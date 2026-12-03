@@ -264,6 +264,9 @@ func NewWithFiles(m *sandbox.Manager, log *slog.Logger, met Metrics, fc *files.C
 	}
 	if fc != nil && m.TransfersSupported() {
 		tools = append(tools, transferTools(a, m, fc)...)
+		if _, office := cfg.Languages["office"]; office && cfg.DocumentExport {
+			tools = append(tools, exportTool(a, m, fc))
+		}
 	}
 	return tools
 }

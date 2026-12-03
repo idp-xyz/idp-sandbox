@@ -1,0 +1,132 @@
+package sandbox
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// document_export's run (ADR-0001 D26). The command is one fixed argument vector: no text of the caller's reaches it, the
+// file's content goes in as in.md and nothing but the file's path is named. A title comes from the Markdown's front matter.
+var exportArgv = [...]string{"md2pdf", "--export", "/work/in.md", "/work/out.pdf"}
+
+// ExportArgv is the command an export runs.
+func ExportArgv() []string { return append([]string(nil), exportArgv[:]...) }
+
+// ExportInputMax is the largest Markdown an export takes (md2pdf --export refuses more as well).
+const ExportInputMax = 256 << 10
+
+// AdmitExport counts one export of owner in the last minute and refuses (ErrRateLimited) the one over Config.ExportsPerMinute.
+func (m *Manager) AdmitExport(owner string) error {
+	if err := m.checkOwner(owner); err != nil {
+		return err
+	}
+	m.exportMu.Lock()
+	defer m.exportMu.Unlock()
+	now := m.now()
+	recent := m.exportTimes[owner][:0]
+	for _, at := range m.exportTimes[owner] {
+		if now.Sub(at) < time.Minute {
+			recent = append(recent, at)
+		}
+	}
+	if len(recent) >= m.cfg.ExportsPerMinute {
+		m.exportTimes[owner] = recent
+		return ErrRateLimited
+	}
+	m.exportTimes[owner] = append(recent, now)
+	return nil
+}
+
+func (m *Manager) pruneExportTimes() {
+	m.exportMu.Lock()
+	defer m.exportMu.Unlock()
+	now := m.now()
+	for owner, times := range m.exportTimes {
+		if len(times) == 0 || now.Sub(times[len(times)-1]) >= time.Minute {
+			delete(m.exportTimes, owner)
+		}
+	}
+}
+
+// ExportResult is what an export run left: its result and, when it exited 0 and wrote one, the PDF.
+type ExportResult struct {
+	Run RunResult
+	PDF []byte
+}
+
+// RunExport makes a PDF of markdown: a fresh workspace of its own (it counts against Config.MaxExports, never against
+// MaxWorkspaces or the member's MaxPerOwner), the text as in.md, the one fixed command in the office image without network
+// and within the run time limit, the PDF read back, and the workspace deleted whatever happened. It does not check the
+// rate; AdmitExport does.
+func (m *Manager) RunExport(ctx context.Context, owner string, markdown []byte) (ExportResult, error) {
+	if err := m.checkOwner(owner); err != nil {
+		return ExportResult{}, err
+	}
+	lang, ok := m.cfg.Languages["office"]
+	if !ok {
+		return ExportResult{}, fmt.Errorf("%w: the office image is not configured", ErrInvalid)
+	}
+	if len(markdown) == 0 || len(markdown) > ExportInputMax {
+		return ExportResult{}, fmt.Errorf("%w: the Markdown must be 1..%d bytes", ErrInvalid, ExportInputMax)
+	}
+	m.exportMu.Lock()
+	if m.exportsLive >= m.cfg.MaxExports {
+		m.exportMu.Unlock()
+		return ExportResult{}, ErrExportBusy
+	}
+	m.exportsLive++
+	m.exportMu.Unlock()
+	defer func() {
+		m.exportMu.Lock()
+		m.exportsLive--
+		m.exportMu.Unlock()
+	}()
+
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ExportResult{}, err
+	}
+	name := m.cfg.Namespace + "x" + hex.EncodeToString(b[:])
+	if err := m.be.CreateWorkspace(ctx, name, m.cfg.Limits.WorkspaceBytes); err != nil {
+		return ExportResult{}, err
+	}
+	defer func() {
+		// the caller may have gone away (a timeout, a cancelled request): the workspace is deleted all the same
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := m.be.DeleteWorkspace(dctx, name); err != nil {
+			m.log.Warn("export: delete", "err", err)
+		}
+	}()
+	if err := m.be.WriteFile(ctx, name, "in.md", markdown); err != nil {
+		return ExportResult{}, err
+	}
+	timeout := m.cfg.Limits.Timeout
+	if timeout <= 0 || timeout > 20*time.Second {
+		timeout = 20 * time.Second
+	}
+	res, err := m.be.Run(ctx, RunSpec{Workspace: name, Image: lang.Image, Cmd: ExportArgv(), Limits: m.cfg.Limits,
+		Timeout: timeout, Egress: false})
+	if err != nil {
+		return ExportResult{}, err
+	}
+	out := ExportResult{Run: res}
+	if res.ExitCode != 0 || res.TimedOut || res.OOMKilled {
+		return out, nil
+	}
+	var data []byte
+	if br, ok := m.be.(BinaryReader); ok {
+		data, err = br.ReadBytes(ctx, name, "out.pdf", m.cfg.MaxTransferBytes)
+	} else {
+		data, err = m.be.ReadFile(ctx, name, "out.pdf", m.cfg.MaxTransferBytes)
+	}
+	if err != nil && !errors.Is(err, ErrNoFile) {
+		return ExportResult{}, err
+	}
+	out.PDF = data
+	return out, nil
+}

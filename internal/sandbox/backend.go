@@ -90,4 +90,6 @@ var (
 	ErrInvalid      = errors.New("invalid argument")
 	ErrFileTooLarge = errors.New("file too large")
 	ErrNoFile       = errors.New("no such file")
+	ErrRateLimited  = errors.New("too many exports in the last minute; try again in a minute")
+	ErrExportBusy   = errors.New("the sandbox has no room for another export right now; try again later")
 )

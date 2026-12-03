@@ -19,13 +19,17 @@ FONT_FILES = {FONT: "NotoSansSC-Regular.ttf", BOLD: "NotoSansSC-Bold.ttf"}
 WIDE_TABLE = 9  # columns from which a table turns the pages to landscape
 
 USAGE = """usage: md2pdf IN.md OUT.pdf [--title TITLE] [--landscape]
+       md2pdf --export IN.md OUT.pdf
        md2pdf --dump IN.md
 
   Sets headings, paragraphs, lists, tables, fenced code, quotes, rules, links and local PNG or JPEG pictures on A4.
   A table of nine or more columns turns the pages to landscape.
   --title      the document's title (default: its first heading, else the file name)
   --landscape  landscape pages
-  --dump       print how the Markdown was read, as JSON, and write nothing"""
+  --export     the mode for text a model wrote (document_export): pictures are placeholders and nothing is read from disk, links
+               show their address and only http, https and mailto are kept, raw HTML is dropped, at most 50 pages, 200 table rows,
+               12 table columns, 6 levels of lists and quotes, 256 KiB of input; the title comes from the front matter only
+  --dump       print how the Markdown was read, as JSON, and write nothing (--dump --export: as read in the export mode)"""
 
 FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([^`]*)$")
 HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
@@ -38,8 +42,35 @@ CELL_RULE = re.compile(r":?-+:?")
 PICTURE = re.compile(r'^!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)$')
 
 
+# the export mode (md2pdf --export): what text a model wrote may do. It is the same parser and the same page setter, with these
+# caps and without the parts that read the disk or make a link that clicks anywhere
+EXPORT = False
+EXPORT_INPUT_MAX = 256 * 1024
+EXPORT_PAGES = 50
+EXPORT_TABLE_ROWS = 200
+EXPORT_TABLE_COLS = 12
+EXPORT_DEPTH = 6  # levels of a list, and of quotes in quotes
+SAFE_URL = re.compile(r"^(?:https?://|mailto:)[^\s<>\"]{1,1500}$", re.I)
+HTML_TAG = re.compile(
+    r"</?(?:a|abbr|b|big|blockquote|body|button|center|cite|code|dd|del|details|div|dl|dt|em|embed|font|footer|form|frame|h[1-6]|head|header"
+    r"|hr|html|i|iframe|img|input|ins|kbd|label|li|link|main|mark|meta|nav|object|ol|option|p|param|picture|pre|q|s|samp|section|select|small"
+    r"|source|span|strike|strong|sub|summary|sup|svg|table|tbody|td|textarea|tfoot|th|thead|tr|tt|u|ul|video|audio|canvas|math|base|template)"
+    r"(?:[\s/][^<>\n]*)?/?>", re.I)
+HTML_BLOCK = re.compile(r"<(script|style)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+REFERENCE = re.compile(r"^ {0,3}\[[^\]]+\]:[ \t]*\S.*$")
+IMAGE_ANY = re.compile(r"!\[([^\]\n]*)\](?:\([^)\n]*\)|\[[^\]\n]*\])?")
+
+
 class Failure(Exception):
-    pass
+    code = 1
+
+
+class TooLarge(Failure):
+    code = 3  # the input is over the cap
+
+
+class PageLimit(Failure):
+    code = 4  # the document would have more pages than the cap
 
 
 class Arguments(argparse.ArgumentParser):
@@ -99,11 +130,19 @@ def table_at(lines, i):
     if len(head) != len(rule) or not all(CELL_RULE.fullmatch(c) for c in rule):
         return None
     align = ["center" if c[0] == c[-1] == ":" and len(c) > 1 else "right" if c[-1] == ":" else "left" for c in rule]
-    rows, i = [], i + 2
+    rows, i, columns, dropped = [], i + 2, len(head), 0
+    if EXPORT and columns > EXPORT_TABLE_COLS:
+        head, align = head[:EXPORT_TABLE_COLS], align[:EXPORT_TABLE_COLS]
     while i < len(lines) and lines[i].strip() and "|" in lines[i] and not FENCE.match(lines[i]):
-        cells = split_row(lines[i])
-        rows.append((cells + [""] * len(head))[: len(head)])
+        if EXPORT and len(rows) >= EXPORT_TABLE_ROWS:
+            dropped += 1  # the rows are counted and not kept
+        else:
+            cells = split_row(lines[i])
+            rows.append((cells + [""] * columns)[: len(head)])
         i += 1
+    if EXPORT and (dropped or columns > len(head)):
+        said = ([f"已省略 {dropped} 行"] if dropped else []) + ([f"已省略 {columns - len(head)} 列"] if columns > len(head) else [])
+        rows.append(["…（" + "，".join(said) + "）"] + [""] * (len(head) - 1))
     return {"type": "table", "align": align, "header": head, "rows": rows}, i
 
 
@@ -135,6 +174,8 @@ def list_at(lines, i):
             if not depths or indent > depths[-1]:
                 depths.append(indent)
             level = len(depths) - 1
+            if EXPORT and level >= EXPORT_DEPTH:
+                level = EXPORT_DEPTH - 1  # nested deeper than the cap: set at the deepest level there is
             for deeper in [k for k in numbers if k > level]:
                 del numbers[deeper]
             if number:
@@ -154,7 +195,7 @@ def list_at(lines, i):
     return {"type": "list", "items": items}, i
 
 
-def parse(lines):
+def parse(lines, depth=0):
     """The blocks of a Markdown text."""
     blocks, para, i = [], [], 0
 
@@ -205,13 +246,13 @@ def parse(lines):
             blocks.append({"type": "hr"})
             i += 1
             continue
-        if QUOTE.match(line):
+        if QUOTE.match(line) and not (EXPORT and depth >= EXPORT_DEPTH):  # deeper quotes are text: no stack to overflow
             flush()
             inner = []
             while i < len(lines) and QUOTE.match(lines[i]):
                 inner.append(QUOTE.match(lines[i]).group(1))
                 i += 1
-            blocks.append({"type": "quote", "blocks": parse(inner)})
+            blocks.append({"type": "quote", "blocks": parse(inner, depth + 1)})
             continue
         if BULLET.match(line) or NUMBER.match(line):
             flush()
@@ -226,17 +267,48 @@ def parse(lines):
     return blocks
 
 
+def export_text(text):
+    """The text of the export mode before it is parsed: what a script or a style holds, and the lines that define a link
+    reference (which only ever lead somewhere else), are gone. Fenced code is left as it is."""
+    out, plain_part, fence = [], [], None
+
+    def flush():
+        chunk = HTML_BLOCK.sub("", "\n".join(plain_part))
+        out.extend(line for line in chunk.split("\n") if not REFERENCE.match(line))
+        del plain_part[:]
+
+    for line in text.split("\n"):
+        m = FENCE.match(line)
+        if fence is None and m:
+            flush()
+            fence = m.group(1)[0]
+            out.append(line)
+        elif fence is not None:
+            out.append(line)
+            if m and m.group(1)[0] == fence and not m.group(2).strip():
+                fence = None
+        else:
+            plain_part.append(line)
+    flush()
+    return "\n".join(out)
+
+
 def read(path):
     """The blocks of the Markdown file and the title its front matter gives, if any."""
     try:
         with open(path, "rb") as f:
-            text = f.read().decode("utf-8-sig")
+            raw = f.read(EXPORT_INPUT_MAX + 1) if EXPORT else f.read()
+        if EXPORT and len(raw) > EXPORT_INPUT_MAX:
+            raise TooLarge(f"the input is larger than {EXPORT_INPUT_MAX} bytes")
+        text = raw.decode("utf-8-sig")
     except OSError as err:
         raise Failure(f"{path}: {err.strerror or err}")
     except UnicodeDecodeError:
         raise Failure(f"{path} is not UTF-8 text")
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
     text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    if EXPORT:
+        text = export_text(text)
     lines = [line.expandtabs(4) for line in text.split("\n")]
     title = ""
     if lines and lines[0].strip() == "---":
@@ -247,6 +319,8 @@ def read(path):
                     m = re.match(r"^title:\s*(.+?)\s*$", meta)
                     if m:
                         title = m.group(1).strip("\"'")
+                        if EXPORT:  # a title is metadata of the PDF: one line, no control characters, not long
+                            title = "".join(ch for ch in title if ch >= " " and ch != "\x7f")[:200]
                 lines = lines[end + 1:]
                 break
             if lines[end].strip() and not re.match(r"^([A-Za-z_][\w .-]*:(\s.*)?|\s+\S.*)$", lines[end]):
@@ -278,15 +352,35 @@ def inline(text):
     def link(m):
         return keep('<a href="%s" color="#1a5fb4">' % html.escape(m.group(2), quote=True)) + m.group(1) + keep("</a>")
 
+    def shown_image(m):
+        alt = " ".join(m.group(1).split())
+        return keep(esc("[图片：%s]" % alt if alt else "[图片]"))
+
+    def shown_link(m):
+        """text (url) for http, https and mailto, which click; any other address (javascript:, file:, smb:, data:, a path) is
+        not shown and not a link: only the text stays"""
+        dest = m.group(2).strip()
+        url = (dest.split(None, 1) or [""])[0].strip("<>")
+        if not SAFE_URL.match(url):
+            return m.group(1)
+        return (keep('<a href="%s" color="#1a5fb4">' % html.escape(url, quote=True)) + m.group(1) + keep("</a>")
+                + keep(esc(" (%s)" % url)))
+
     def bare(m):
         return keep('<a href="%s" color="#1a5fb4">%s</a>' % (html.escape(m.group(1), quote=True), esc(m.group(1))))
 
     text = re.sub(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", code, text)
     text = re.sub(r"\\([!-/:-@\[-`{-~])", lambda m: keep(esc(m.group(1))), text)
-    text = re.sub(r'!\[([^\]]*)\]\(\s*<?[^)\s>]+>?(?:\s+"[^"]*")?\s*\)', lambda m: keep(esc("[%s]" % (m.group(1) or "picture"))), text)
-    text = re.sub(r'\[([^\]]+)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)', link, text)
+    if EXPORT:
+        text = IMAGE_ANY.sub(shown_image, text)  # any picture, in any notation: a placeholder
+        text = re.sub(r"\[([^\]\n]+)\]\(([^)\n]*)\)", shown_link, text)
+    else:
+        text = re.sub(r'!\[([^\]]*)\]\(\s*<?[^)\s>]+>?(?:\s+"[^"]*")?\s*\)', lambda m: keep(esc("[%s]" % (m.group(1) or "picture"))), text)
+        text = re.sub(r'\[([^\]]+)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)', link, text)
     text = re.sub(r"<((?:https?://|mailto:)[^>\s]+)>", bare, text)
     text = re.sub(r"<br\s*/?>", lambda m: keep("<br/>"), text, flags=re.I)
+    if EXPORT:
+        text = HTML_TAG.sub("", text)  # raw HTML is dropped: the tag, not the words between
     text = esc(text)
     text = re.sub(r"(\*\*\*|___)(?=\S)(.+?)(?<=\S)\1", r"<b>\2</b>", text)
     text = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"<b>\1</b>", text)
@@ -467,6 +561,8 @@ def render(blocks, out, title, sideways, base):
         return grid
 
     def picture(alt, source, room):
+        if EXPORT:  # a belt: the export mode never gets here, and a picture is never read from disk
+            raise Failure("a picture was asked for in the export mode")
         path = source if os.path.isabs(source) else os.path.join(base, source)
         try:
             from PIL import Image as Picture
@@ -493,7 +589,7 @@ def render(blocks, out, title, sideways, base):
             if kind == "h" and block["text"]:
                 yield paragraph(block["text"], variant(heads[min(block["level"], 4)], leftIndent=indent))
             elif kind == "p":
-                alone = PICTURE.match(block["text"])
+                alone = None if EXPORT else PICTURE.match(block["text"])
                 yield picture(alone.group(1), alone.group(2), room) if alone else paragraph(block["text"], base_style)
             elif kind == "code":
                 yield code(block["text"], room)
@@ -529,6 +625,9 @@ def render(blocks, out, title, sideways, base):
             self.kept = []
 
         def showPage(self):
+            if EXPORT and len(self.kept) >= EXPORT_PAGES:
+                # as the pages are emitted, not after the rendering: a document of any length costs one page past the cap
+                raise PageLimit(f"more than {EXPORT_PAGES} pages (stopped while setting page {EXPORT_PAGES + 1})")
             self.kept.append(dict(self.__dict__))
             self._startPage()
 
@@ -560,13 +659,16 @@ def main(argv):
     parser.add_argument("--title")
     parser.add_argument("--landscape", action="store_true")
     parser.add_argument("--dump", action="store_true")
+    parser.add_argument("--export", action="store_true")
     try:
         args = parser.parse_args(argv[1:])
-        if len(args.files) != (1 if args.dump else 2):
+        if len(args.files) != (1 if args.dump else 2) or (args.export and (args.title is not None or args.landscape)):
             raise Failure("usage")
     except Failure:
         print(USAGE, file=sys.stderr)
         return 2
+    global EXPORT
+    EXPORT = args.export
     source = args.files[0]
     part = ""
     try:
@@ -586,7 +688,7 @@ def main(argv):
         os.replace(part, out)
     except Failure as err:
         print(f"md2pdf: {err}", file=sys.stderr)
-        return 1
+        return err.code
     except OSError as err:
         print(f"md2pdf: {err.filename or source}: {err.strerror or err}", file=sys.stderr)
         return 1

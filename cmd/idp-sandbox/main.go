@@ -35,6 +35,12 @@
 //	                           it offers sandbox_import_file and sandbox_export_file (ADR-0001 D15; on Kubernetes the bytes
 //	                           travel in pieces through ConfigMaps and pod logs, D19)
 //	IDP_SANDBOX_TRANSFER_MB     largest file moved in or out (default 25; at most the workspace's size)
+//	IDP_SANDBOX_DOCUMENT_EXPORT 1 offers document_export (ADR-0001 D26): Markdown to a PDF or .md delivered to the member in one
+//	                           call. Default off: the catalog is then exactly what it was. Needs IDP_SANDBOX_FILES_URL and the
+//	                           office image (the service refuses to start without them); the gateway has to re-discover, review
+//	                           and publish the new tool before a member can use it
+//	IDP_SANDBOX_MAX_EXPORTS     export workspaces at the same time, a pool of their own (default 4)
+//	IDP_SANDBOX_EXPORTS_PER_MINUTE  exports one member may make in a minute (default 6)
 package main
 
 import (
@@ -133,6 +139,9 @@ func main() {
 	cfg.MaxConcurrent = int(envInt("IDP_SANDBOX_MAX_CONCURRENT", int64(cfg.MaxConcurrent)))
 	cfg.MaxPerOwner = int(envInt("IDP_SANDBOX_MAX_PER_CALLER", int64(cfg.MaxPerOwner)))
 	cfg.RequireOwner = os.Getenv("IDP_SANDBOX_REQUIRE_CALLER") != "false"
+	cfg.DocumentExport = os.Getenv("IDP_SANDBOX_DOCUMENT_EXPORT") == "1"
+	cfg.MaxExports = int(envInt("IDP_SANDBOX_MAX_EXPORTS", int64(cfg.MaxExports)))
+	cfg.ExportsPerMinute = int(envInt("IDP_SANDBOX_EXPORTS_PER_MINUTE", int64(cfg.ExportsPerMinute)))
 	cfg.IdleTTL = time.Duration(envInt("IDP_SANDBOX_IDLE_MIN", int64(cfg.IdleTTL.Minutes()))) * time.Minute
 	cfg.MaxTransferBytes = envInt("IDP_SANDBOX_TRANSFER_MB", cfg.MaxTransferBytes>>20) << 20
 	if cfg.MaxTransferBytes > cfg.Limits.WorkspaceBytes {
@@ -266,6 +275,10 @@ func main() {
 		}
 		fc = files.NewClient(u, cfg.MaxTransferBytes)
 		log.Info("file transfers enabled", "endpoint", u, "maxMB", cfg.MaxTransferBytes>>20)
+	}
+	if cfg.DocumentExport && (fc == nil || cfg.Languages["office"].Image == "") {
+		fmt.Fprintln(os.Stderr, "IDP_SANDBOX_DOCUMENT_EXPORT=1 needs IDP_SANDBOX_FILES_URL and IDP_SANDBOX_OFFICE_IMAGE")
+		os.Exit(2)
 	}
 	srv := mcp.New("idp-sandbox", version,
 		"Runs code in an isolated sandbox: create a workspace, write files, run Python or shell, read the results. There is no network and nothing persists beyond the workspace.",

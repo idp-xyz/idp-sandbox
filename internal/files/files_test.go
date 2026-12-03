@@ -148,3 +148,40 @@ func TestClientPresentsTheTicketAndReadsTheFile(t *testing.T) {
 		t.Fatalf("a file over the limit: %v", err)
 	}
 }
+
+// E4: the name of a file made by document_export: one path element, no control, bidi or format characters, the
+// extension forced (the old one stripped, then .pdf or .md appended), at most 120 bytes.
+func TestExportName(t *testing.T) {
+	long := strings.Repeat("长", 80) // 240 bytes
+	for _, c := range []struct{ in, ext, want string }{
+		{"../../x.sh", ".pdf", "x.pdf"},
+		{`..\..\win\x.bat`, ".pdf", "x.pdf"},
+		{"/etc/passwd", ".md", "passwd.md"},
+		{"report.pdf", ".pdf", "report.pdf"},
+		{"report.md", ".pdf", "report.pdf"},
+		{"report", ".md", "report.md"},
+		{"v1.2 report", ".pdf", "v1.2 report.pdf"}, // ".2 report" is not an extension
+		{"a\u202eb\u202ac.exe", ".pdf", "abc.pdf"},
+		{"a\u2066b\u2069\u200bc\u200fd\ufeffe", ".pdf", "abcde.pdf"},
+		{"a\x00b\x1bc\x7fd\u0085e\r\nf", ".pdf", "abcdef.pdf"},
+		{"a\u2028b\u2029c", ".pdf", "abc.pdf"},
+		{`a:b*c?"d<e>f|g`, ".pdf", "abcdefg.pdf"},
+		{"...hidden", ".pdf", "hidden.pdf"},
+		{"  spaced  .txt ", ".md", "spaced.md"},
+		{"", ".pdf", "document.pdf"},
+		{"\u202e\u200b", ".pdf", "document.pdf"},
+		{"..", ".md", "document.md"},
+		{"报价单-修订.docx", ".pdf", "报价单-修订.pdf"},
+	} {
+		if got := ExportName(c.in, c.ext); got != c.want {
+			t.Errorf("ExportName(%q, %q) = %q, want %q", c.in, c.ext, got, c.want)
+		}
+	}
+	got := ExportName(long+".docx", ".pdf")
+	if len(got) > 120 || !strings.HasSuffix(got, ".pdf") || !utf8.ValidString(got) || !strings.HasPrefix(got, "长长") {
+		t.Errorf("a long name: %d bytes %q", len(got), got)
+	}
+	if got := ExportName(strings.Repeat("a", 500), ".md"); len(got) != 120 || !strings.HasSuffix(got, ".md") {
+		t.Errorf("%d bytes", len(got))
+	}
+}

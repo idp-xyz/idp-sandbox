@@ -51,6 +51,14 @@ type Config struct {
 	// MaxTransferBytes bounds a file imported from or exported to the Workspace (ADR-0001 D15); 0 = no transfers.
 	MaxTransferBytes int64
 	Namespace        string // prefix of workspace names
+	// DocumentExport offers the document_export tool (ADR-0001 D26). Off by default: a new tool changes the catalog the
+	// gateway pinned, and the gateway then blocks every tool of the server until it is re-reviewed.
+	DocumentExport bool
+	// MaxExports is the pool of ephemeral export workspaces. It is separate from MaxWorkspaces and MaxPerOwner, so a member
+	// who holds all of their workspaces can still export, and exports cannot take the members' workspaces away.
+	MaxExports int
+	// ExportsPerMinute is how many exports one member may make in a minute.
+	ExportsPerMinute int
 }
 
 // DefaultConfig is conservative: 256 MiB, one CPU, 64 processes, 20 s, 64 KiB of output, 64 MiB workspace.
@@ -68,6 +76,7 @@ func DefaultConfig(pythonImage, shellImage string) Config {
 		},
 		MaxWorkspaces: 64, MaxPerOwner: 8, RequireOwner: true, MaxConcurrent: 8, IdleTTL: 30 * time.Minute, MaxLifetime: 4 * time.Hour,
 		MaxCodeBytes: 256 << 10, MaxFileBytes: 1 << 20, MaxTransferBytes: 25 << 20, Namespace: "idp-sbx-",
+		MaxExports: 4, ExportsPerMinute: 6,
 	}
 }
 
@@ -87,6 +96,10 @@ type Manager struct {
 	mu         sync.Mutex
 	workspaces map[string]*workspace
 	slots      chan struct{}
+
+	exportMu    sync.Mutex
+	exportsLive int                    // export workspaces now, against Config.MaxExports
+	exportTimes map[string][]time.Time // per owner, the exports of the last minute
 }
 
 // New creates a manager and removes whatever an earlier process left behind.
@@ -97,7 +110,7 @@ func New(ctx context.Context, cfg Config, be Backend, log *slog.Logger) (*Manage
 	if err := be.Sweep(ctx); err != nil {
 		return nil, fmt.Errorf("sweep: %w", err)
 	}
-	return &Manager{cfg: cfg, be: be, log: log, now: time.Now, workspaces: map[string]*workspace{},
+	return &Manager{cfg: cfg, be: be, log: log, now: time.Now, workspaces: map[string]*workspace{}, exportTimes: map[string][]time.Time{},
 		slots: make(chan struct{}, cfg.MaxConcurrent)}, nil
 }
 
@@ -353,6 +366,7 @@ func (m *Manager) Reap(ctx context.Context) int {
 		}
 	}
 	m.mu.Unlock()
+	m.pruneExportTimes()
 	for _, id := range gone {
 		if err := m.be.DeleteWorkspace(ctx, m.cfg.Namespace+id); err != nil {
 			m.log.Warn("reap", "workspace", id[:8], "err", err)

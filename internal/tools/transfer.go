@@ -96,18 +96,34 @@ func transferTools(a *api, m *sandbox.Manager, fc *files.Client) []mcp.Tool {
 				if err != nil {
 					return failure(err), detail
 				}
-				if err := files.Check(name, data); err != nil {
-					return mcp.Result{Text: err.Error(), IsError: true}, detail + " check=refused"
-				}
-				f, err := fc.Put(ctx, in.Target, name, files.MediaType(name), data)
-				if err != nil {
-					a.log.Warn("export", "err", err)
-					return transferFailure(err), detail
-				}
-				return mcp.Result{Text: fmt.Sprintf("delivered %s (%d bytes) to the member", f.Name, f.Size),
-					Structured: map[string]any{"deliveredFile": f}}, detail + " sha256=" + short(f.SHA256)
+				res, detail, _ := a.deliveredFile(ctx, fc, in.Target, name, data, detail)
+				return res, detail
 			})},
 	}
+}
+
+// deliveredFile is the one place a file goes to the member: the file is checked (files.Check), the Workspace takes it with
+// the run's write ticket, and the structured result names the delivered file. sandbox_export_file and document_export both
+// end here, so a delivery looks the same whichever made the file. The third result is the reason a delivery failed, as an
+// errorCode ("" when it did not): file_refused, no_delivery, too_large or delivery_failed.
+func (a *api) deliveredFile(ctx context.Context, fc *files.Client, target, name string, data []byte, detail string) (mcp.Result, string, string) {
+	if err := files.Check(name, data); err != nil {
+		return mcp.Result{Text: err.Error(), IsError: true}, detail + " check=refused", "file_refused"
+	}
+	f, err := fc.Put(ctx, target, name, files.MediaType(name), data)
+	if err != nil {
+		a.log.Warn("export", "err", err)
+		code := "delivery_failed"
+		switch {
+		case errors.Is(err, files.ErrTicket), errors.Is(err, files.ErrNotYours):
+			code = "no_delivery"
+		case errors.Is(err, files.ErrTooLarge), errors.Is(err, sandbox.ErrFileTooLarge):
+			code = "too_large"
+		}
+		return transferFailure(err), detail, code
+	}
+	return mcp.Result{Text: fmt.Sprintf("delivered %s (%d bytes) to the member", f.Name, f.Size),
+		Structured: map[string]any{"deliveredFile": f}}, detail + " sha256=" + short(f.SHA256), ""
 }
 
 func transferFailure(err error) mcp.Result {

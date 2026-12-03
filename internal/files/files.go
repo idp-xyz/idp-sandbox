@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -270,4 +271,45 @@ func SafeName(name string) string {
 		out = out[:cut] + ext
 	}
 	return out
+}
+
+// exportNameMax bounds the name of a file document_export makes, in bytes.
+const exportNameMax = 120
+
+var plainExtension = regexp.MustCompile(`^\.[A-Za-z0-9]{1,5}$`)
+
+// ExportName is the name of a file the sandbox makes for a member out of a model's words (document_export; platform
+// design delegated-delivery-and-export 6.5): one path element, without control characters, line separators or the
+// bidirectional and zero-width format characters that make a name read otherwise than it is (U+202A-202E, U+2066-2069,
+// U+200B-200F, U+FEFF), and with the extension forced: the existing one is cut off, then ext (".pdf" or ".md") is added.
+// An extension is a dot and one to five letters or digits, so "v1.2 report" keeps its ".2 report". At most 120 bytes, never
+// half a character; a name with nothing left is "document".
+func ExportName(name, ext string) string {
+	name = path.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r < 0x20, r == 0x7f, r >= 0x80 && r < 0xa0, r == 0x2028, r == 0x2029,
+			r >= 0x202a && r <= 0x202e, r >= 0x2066 && r <= 0x2069, r >= 0x200b && r <= 0x200f, r == 0xfeff,
+			r == utf8.RuneError, strings.ContainsRune(`/:*?"<>|`, r):
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := strings.TrimSpace(b.String())
+	if e := path.Ext(out); plainExtension.MatchString(e) {
+		out = strings.TrimSpace(strings.TrimSuffix(out, e))
+	}
+	out = strings.Trim(strings.TrimLeft(out, "."), " .")
+	if out == "" {
+		out = "document"
+	}
+	if room := exportNameMax - len(ext); len(out) > room {
+		cut := room
+		for cut > 0 && !utf8.RuneStart(out[cut]) {
+			cut--
+		}
+		out = out[:cut]
+	}
+	return out + ext
 }
