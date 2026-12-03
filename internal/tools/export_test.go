@@ -84,9 +84,13 @@ func (b *expBE) Run(_ context.Context, s sandbox.RunSpec) (sandbox.RunResult, er
 	if b.run != nil {
 		return b.run(s, b)
 	}
-	in := b.files[s.Workspace+"/in.md"]
 	b.mu.Lock()
-	b.files[s.Workspace+"/out.pdf"] = append([]byte("%PDF-1.4 fake "), in...)
+	in := b.files[s.Workspace+"/in.md"]
+	if len(s.Cmd) > 1 && s.Cmd[1] == "--export-md" {
+		b.files[s.Workspace+"/out.md"] = append([]byte("sanitised: "), in...)
+	} else {
+		b.files[s.Workspace+"/out.pdf"] = append([]byte("%PDF-1.4 fake "), in...)
+	}
 	b.mu.Unlock()
 	return sandbox.RunResult{Stdout: "wrote /work/out.pdf", Duration: time.Millisecond}, nil
 }
@@ -206,7 +210,7 @@ func TestExportSchemaAndAnnotations(t *testing.T) {
 	wantSchema := `{"type":"object","additionalProperties":false,"required":["markdown","target","name"],"properties":{
 	  "markdown":{"type":"string","minLength":1,"maxLength":262144,"format":"idp-member-text","description":"The document, as Markdown (headings, paragraphs, lists, tables, code, quotes, links). Pictures and HTML are not carried over; a title can go in front matter (title: ...)."},
 	  "target":{"type":"string","minLength":1,"maxLength":8192,"format":"idp-delivery","description":"output"},
-	  "name":{"type":"string","minLength":1,"maxLength":200,"description":"The file name the member sees, for example 季度报告. The extension is set from format."},
+	  "name":{"type":"string","minLength":1,"maxLength":200,"format":"idp-member-text","description":"The file name the member sees, for example 季度报告. The extension is set from format."},
 	  "format":{"type":"string","enum":["pdf","md"],"description":"pdf (default) or md (the Markdown itself, as a .md file)."}}}`
 	var want any
 	if err := json.Unmarshal([]byte(wantSchema), &want); err != nil {
@@ -320,19 +324,26 @@ func TestExportWithoutATicketIsTheSameRefusalAsExportFile(t *testing.T) {
 	}
 }
 
-// format md needs no container: the text goes out as a .md file, from the same delivery path.
-func TestExportMarkdownNeedsNoContainer(t *testing.T) {
+// format md goes through the same sanitiser as the PDF (md2pdf --export-md, one more fixed argv), then is delivered as
+// a .md file from the same delivery path; the model's markdown is never delivered as it came.
+func TestExportMarkdownRunsTheSameSanitiser(t *testing.T) {
 	r := newRig(t, true, nil)
-	md := "# 标题\n\n- a\n- b\n"
+	md := "# 标题\n\n![x](/etc/passwd) <script>x</script>\n"
 	res := r.export(t, "bob", map[string]any{"markdown": md, "name": "笔记.pdf", "format": "md"})
 	if res["isError"] != nil {
 		t.Fatalf("%v", res)
 	}
-	if string(r.ws.delivered) != md || r.ws.name != "笔记.md" {
+	if string(r.ws.delivered) != "sanitised: "+md || r.ws.name != "笔记.md" {
 		t.Errorf("delivered %q as %q", r.ws.delivered, r.ws.name)
 	}
-	if r.be.runCount() != 0 || len(r.be.created) != 0 {
-		t.Errorf("a container was used: runs %d created %v", r.be.runCount(), r.be.created)
+	if len(r.be.runs) != 1 || !reflect.DeepEqual(r.be.runs[0].Cmd, []string{"md2pdf", "--export-md", "/work/in.md", "/work/out.md"}) || r.be.runs[0].Egress {
+		t.Fatalf("runs %+v", r.be.runs)
+	}
+	if !reflect.DeepEqual(r.be.runs[0].Cmd, sandbox.ExportArgvFor("md")) {
+		t.Error("not the package's constant")
+	}
+	if len(r.be.live) != 0 {
+		t.Errorf("workspaces left: %v", r.be.live)
 	}
 	if res["structuredContent"].(map[string]any)["deliveredFile"].(map[string]any)["mediaType"] != "text/markdown" {
 		t.Errorf("%v", res)
@@ -460,5 +471,105 @@ func TestExportErrorCodes(t *testing.T) {
 				t.Errorf("workspaces left: %v", r.be.live)
 			}
 		})
+	}
+}
+
+// D31 item 6: a full pool does not eat the member's six exports a minute: the slot is taken first, and the rate is
+// charged only to a call that has one. The reviewer's sequence: six refusals for capacity, then the pool frees.
+func TestExportFullPoolDoesNotChargeTheRate(t *testing.T) {
+	r := newRig(t, true, func(c *sandbox.Config) { c.MaxExports = 1 })
+	r.be.entered, r.be.gate = make(chan struct{}, 4), make(chan struct{})
+	done := make(chan map[string]any)
+	go func() { done <- r.export(t, "carol", map[string]any{"markdown": "x", "name": "n"}) }()
+	select {
+	case <-r.be.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first export never ran")
+	}
+	for i := 0; i < 6; i++ {
+		if res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n"}); codeOf(res) != "capacity" {
+			t.Fatalf("refusal %d: %v", i, res)
+		}
+	}
+	close(r.be.gate)
+	<-done
+	r.be.entered = nil
+	for i := 1; i <= 6; i++ {
+		if res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n"}); res["isError"] != nil {
+			t.Fatalf("export %d after the pool freed: %v", i, res)
+		}
+	}
+	if res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n"}); codeOf(res) != "rate_limited" {
+		t.Errorf("the 7th: %v", res)
+	}
+}
+
+// D31 item 1: a busy workspace and every capacity refusal carry structuredContent.errorCode in all the tools, and the
+// text is what it was.
+func TestRefusalsCarryAnErrorCode(t *testing.T) {
+	r := newRig(t, true, func(c *sandbox.Config) { c.MaxWorkspaces = 2; c.MaxConcurrent = 2; c.MaxPerOwner = 2 })
+	id := func(who string) string {
+		res := callAs(t, r.ts, who, "sandbox_create", nil)
+		if res["isError"] != nil {
+			t.Fatalf("%v", res)
+		}
+		return res["structuredContent"].(map[string]any)["workspaceId"].(string)
+	}
+	a, b := id("bob"), id("bob")
+	// the quota of the member and the total of workspaces
+	if res := callAs(t, r.ts, "bob", "sandbox_create", nil); res["isError"] != true || codeOf(res) != "capacity" || textOf(res) != sandbox.ErrCapacity.Error() && textOf(res) != sandbox.ErrOwnerQuota.Error() {
+		t.Errorf("sandbox_create at the limit: %v", res)
+	}
+	if res := callAs(t, r.ts, "carol", "sandbox_create", nil); res["isError"] != true || codeOf(res) != "capacity" || textOf(res) != sandbox.ErrCapacity.Error() {
+		t.Errorf("sandbox_create, the sandbox is full: %v", res)
+	}
+	// a run in progress: the same workspace is busy, another run finds no slot
+	r.be.entered, r.be.gate = make(chan struct{}, 4), make(chan struct{})
+	r.be.run = func(sandbox.RunSpec, *expBE) (sandbox.RunResult, error) { return sandbox.RunResult{}, nil }
+	done := make(chan map[string]any, 2)
+	run := func(ws string) map[string]any {
+		return callAs(t, r.ts, "bob", "sandbox_run", map[string]any{"workspaceId": ws, "language": "shell", "code": "true"})
+	}
+	go func() { done <- run(a) }()
+	select {
+	case <-r.be.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no run started")
+	}
+	if res := run(a); res["isError"] != true || codeOf(res) != "busy" || textOf(res) != sandbox.ErrBusy.Error() {
+		t.Errorf("sandbox_run on a busy workspace: %v", res)
+	}
+	if res := callAs(t, r.ts, "bob", "sandbox_delete", map[string]any{"workspaceId": a}); res["isError"] != true || codeOf(res) != "busy" {
+		t.Errorf("sandbox_delete on a busy workspace: %v", res)
+	}
+	go func() { done <- run(b) }() // the second slot
+	select {
+	case <-r.be.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no second run started")
+	}
+	if res := run(a); res["isError"] != true || codeOf(res) != "capacity" || textOf(res) != sandbox.ErrCapacity.Error() {
+		t.Errorf("sandbox_run with no free slot: %v", res)
+	}
+	close(r.be.gate)
+	<-done
+	<-done
+	// an export refused for its rate or for the pool keeps its codes; a refusal that is not about capacity has none
+	if res := callAs(t, r.ts, "bob", "sandbox_read_file", map[string]any{"workspaceId": strings.Repeat("0", 32), "path": "a"}); res["isError"] != true || codeOf(res) != "" {
+		t.Errorf("not found: %v", res)
+	}
+}
+
+// failure is the one place the tools turn an error into a result, so sandbox_export_file, sandbox_import_file and the
+// rest give their busy and capacity refusals the same code.
+func TestFailureMapsErrorsToCodes(t *testing.T) {
+	for err, code := range map[error]string{sandbox.ErrBusy: "busy", sandbox.ErrCapacity: "capacity", sandbox.ErrOwnerQuota: "capacity",
+		sandbox.ErrExportBusy: "capacity", sandbox.ErrRateLimited: "rate_limited", sandbox.ErrNotFound: "", sandbox.ErrInvalid: ""} {
+		res := failure(err)
+		m, _ := res.Structured.(map[string]any)
+		got, _ := m["errorCode"].(string)
+		if got != code || res.Text != err.Error() || !res.IsError {
+			t.Errorf("%v: code %q text %q", err, got, res.Text)
+		}
 	}
 }

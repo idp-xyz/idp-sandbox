@@ -1,6 +1,7 @@
 package office_test
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -55,6 +56,7 @@ type exported struct {
 		Title  string   `json:"title"`
 	}
 	Took time.Duration
+	MD   string // the Markdown of --export-md
 }
 
 func officeImage(t *testing.T) string {
@@ -76,6 +78,17 @@ func officeImage(t *testing.T) string {
 // files in the work directory. It returns what came out.
 func export(t *testing.T, markdown string, extra map[string][]byte, limit int) exported {
 	t.Helper()
+	return exportMode(t, "--export", "out.pdf", markdown, extra, limit)
+}
+
+// exportMD runs `md2pdf --export-md /w/in.md /w/out.md`: the same sanitising, emitted as Markdown.
+func exportMD(t *testing.T, markdown string, limit int) exported {
+	t.Helper()
+	return exportMode(t, "--export-md", "out.md", markdown, nil, limit)
+}
+
+func exportMode(t *testing.T, flag, outName, markdown string, extra map[string][]byte, limit int) exported {
+	t.Helper()
 	img := officeImage(t)
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o777); err != nil {
@@ -92,7 +105,7 @@ func export(t *testing.T, markdown string, extra map[string][]byte, limit int) e
 	for n, b := range extra {
 		must(os.WriteFile(filepath.Join(dir, n), b, 0o644))
 	}
-	script := fmt.Sprintf(`cd /w; timeout -s KILL %d md2pdf --export /w/in.md /w/out.pdf 2>/w/err; echo $? >/w/exit; [ -f /w/out.pdf ] && python3 -I /w/inspect.py /w/out.pdf >/w/info; true`, limit)
+	script := fmt.Sprintf(`cd /w; timeout -s KILL %d md2pdf %s /w/in.md /w/%s 2>/w/err; echo $? >/w/exit; [ -f /w/out.pdf ] && python3 -I /w/inspect.py /w/out.pdf >/w/info; true`, limit, flag, outName)
 	start := time.Now()
 	out, err := exec.Command("docker", "run", "--rm", "--network", "none", "--label", "idp-sandbox-dx-test="+runTag, "--user", fmt.Sprint(os.Getuid()),
 		"-v", dir+":/w", "-v", tool(t, "md2pdf")+":/usr/local/bin/md2pdf:ro", "-m", "512m", img, "sh", "-c", script).CombinedOutput()
@@ -110,8 +123,13 @@ func export(t *testing.T, markdown string, extra map[string][]byte, limit int) e
 		must(json.Unmarshal(info, &r.Info))
 		r.Info.Text = strings.Join(strings.Fields(r.Info.Text), " ")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "out.pdf")); (err == nil) != r.HasPDF {
-		t.Fatalf("out.pdf and its inspection disagree")
+	if outName == "out.md" {
+		b, err := os.ReadFile(filepath.Join(dir, "out.md"))
+		r.HasPDF = err == nil
+		r.MD = string(b)
+	}
+	if _, err := os.Stat(filepath.Join(dir, outName)); (err == nil) != r.HasPDF {
+		t.Fatalf("%s and its inspection disagree", outName)
 	}
 	return r
 }
@@ -291,18 +309,21 @@ func TestExportE3NestingIsCapped(t *testing.T) {
 	}
 }
 
-// E3: an inline pattern that backtracks without end is ended by the clock (in the sandbox, the run's timeout) and leaves
-// no file under the name asked for.
-func TestExportE3CatastrophicInlinePatternEndsByTheClockAndLeavesNoFile(t *testing.T) {
-	r := export(t, strings.Repeat("[a](", 60000)+"\n", nil, 4)
-	if r.HasPDF {
-		t.Fatalf("a PDF was written: exit %d", r.Exit)
+// E3: the inline pattern that backtracked without end (a quadratic scan: 60000 "[a](" kept a run for minutes) is read in
+// pieces now and finishes, a PDF or a refusal, well inside the limit; and whatever the clock ends leaves no file (the
+// output is renamed into place only when complete).
+func TestExportE3FormerlyCatastrophicInputFinishesAndAnEndedRunLeavesNoFile(t *testing.T) {
+	r := export(t, strings.Repeat("[a](", 60000)+"\n", nil, 8)
+	if r.Exit == 137 || r.Took > 8*time.Second {
+		t.Fatalf("exit %d after %s", r.Exit, r.Took)
 	}
-	if r.Exit != 137 {
-		t.Fatalf("exit %d: the pattern should have run into the 4 s limit: %s", r.Exit, r.Stderr)
+	// a run that the clock kills halfway (1 s for a document that takes longer to set) leaves no PDF under the name
+	var b strings.Builder
+	for i := 0; i < 6000; i++ {
+		fmt.Fprintf(&b, "段落 %d 的内容 **x** [y](https://example.com/%d)。\n\n", i, i)
 	}
-	if r.Took > 30*time.Second {
-		t.Fatalf("took %s", r.Took)
+	if k := export(t, b.String(), nil, 1); k.Exit == 137 && k.HasPDF {
+		t.Fatal("a PDF was left by a killed run")
 	}
 }
 
@@ -320,6 +341,194 @@ func TestExportTakesTheTitleFromFrontMatterAndRefusesFlags(t *testing.T) {
 	for _, args := range [][]string{{"--export", in, filepath.Join(dir, "o.pdf"), "--title", "t"}, {"--export", "--landscape", in, filepath.Join(dir, "o.pdf")}, {"--export", in}} {
 		if code, out := exits(t, append([]string{tool(t, "md2pdf")}, args...)...); code != 2 {
 			t.Errorf("%v: exit %d: %s", args, code, out)
+		}
+	}
+}
+
+// D31 item 3: format md is the same sanitising, emitted as Markdown: pictures are placeholders, links that do not click
+// are plain text, raw HTML is gone; code and ordinary Markdown stay.
+func TestExportMarkdownIsSanitisedLikeThePDF(t *testing.T) {
+	md := strings.Join([]string{
+		"---", "title: 说明", "---", "",
+		"# 标题 ![](/etc/passwd) ![甲](file:///etc/hostname) ![乙][r]", "",
+		`<img src="http://evil.example/x.png"> 前 <b>粗</b> 后`, "",
+		"<script>", "alert(1)", "</script>", "",
+		"[点我](javascript:alert(2)) [文件](file:///etc/passwd) [数据](data:text/html,x) [相对](notes.md) [好](https://example.com/a) [邮](mailto:a@example.com) <https://auto.example/p>", "",
+		"[r]: /etc/passwd", "",
+		"- **粗** `<b>code</b>` 项", "",
+		"```", "<script>kept</script> ![x](y)", "```", "",
+	}, "\n")
+	r := exportMD(t, md, 30)
+	if r.Exit != 0 || !r.HasPDF {
+		t.Fatalf("exit %d: %s", r.Exit, r.Stderr)
+	}
+	for _, bad := range []string{"/etc/passwd", "<img", "evil.example", "<b>粗", "alert(", "javascript", "file:", "data:", "notes.md", "[r]:"} {
+		if strings.Contains(r.MD, bad) {
+			t.Errorf("the Markdown holds %q:\n%s", bad, r.MD)
+		}
+	}
+	for _, want := range []string{`\[图片\]`, `\[图片：甲\]`, `\[图片：乙\]`, "前 粗 后", "点我", "文件", "数据", "相对", "[好](https://example.com/a)", "[邮](mailto:a@example.com)", "<https://auto.example/p>",
+		"**粗** `<b>code</b>` 项", "<script>kept</script> ![x](y)", "title: 说明"} {
+		if !strings.Contains(r.MD, want) {
+			t.Errorf("the Markdown lacks %q:\n%s", want, r.MD)
+		}
+	}
+	if strings.Contains(r.MD, "](javascript") || strings.Contains(r.MD, "](file") {
+		t.Error("an unsafe link survived")
+	}
+}
+
+// D31 item 4: an adversarial input of 256 KiB for each pre-parse pattern is read in well under the run's limit. Each made a
+// pool slot busy for the whole 20 s before (a quadratic scan).
+func TestExportAdversarialInputsAreLinear(t *testing.T) {
+	python(t)
+	big := func(unit string) string { return strings.Repeat(unit, (256<<10)/len(unit)-40) }
+	cases := map[string]string{
+		"comments":      big("<!--"),
+		"script blocks": big("<script>"),
+		"style blocks":  big("<style >"),
+		"strong":        big("**"),
+		"strong words":  big("**a "),
+		"triple":        big("*** "),
+		"underscores":   big("__ "),
+		"italic":        big("*a"),
+		"strike":        big("~~a"),
+		"code spans":    big("`a"),
+		"links":         big("[a]("),
+		"images":        big("![a]("),
+		"autolinks":     big("<https://"),
+		"tags":          big("<a "),
+		"brackets":      big("["),
+		"lines":         big("**x\n"),
+		"cells":         "|a|b|\n|-|-|\n" + big("|**|**\n"),
+		"list":          big("- **a\n"),
+		"quote":         big("> **a\n"),
+		"setext":        big("a\n"),
+		"refs":          big("[a]: b\n"),
+		"heading space": "# a" + strings.Repeat(" ", 250<<10) + "b\n",
+		"heading hash":  "# a " + big("# "),
+		"list continue": "- a\n" + big("x\n"),
+		"list indent":   big("  - a\n"),
+		"front matter":  "---\ntitle:" + big(" a") + "\n---\n",
+		"hrule":         big("- ") + "x\n",
+		"long row":      "|a|b|\n|-|-|\n" + big("|x") + "\n",
+		"numbers":       big("1. "),
+		"fence":         "```\n" + big("``` ") + "\n",
+		"definitions":   big("[a]:") + "\n",
+		"deep quote":    big(">"),
+		"backslashes":   big("\\"),
+		"entities":      big("&amp;"),
+	}
+	dir := t.TempDir()
+	in := filepath.Join(dir, "in.md")
+	for name, text := range cases {
+		os.WriteFile(in, []byte(text), 0o644)
+		for _, args := range [][]string{{"--dump", "--export", in}, {"--export-md", in, filepath.Join(dir, "o.md")}} {
+			start := time.Now()
+			code, out := within(t, 2*time.Second, append([]string{tool(t, "md2pdf")}, args...)...)
+			if took := time.Since(start); took > 2*time.Second || code != 0 {
+				t.Errorf("%s %v: %s, exit %d %.200s", name, args[0], took, code, out)
+			}
+		}
+	}
+}
+
+// D31 item 5: in the export mode the title comes from the front matter only (no first-heading or file-name fallback), and
+// control, bidi and format characters never reach /Title.
+func TestExportTitleOnlyFromFrontMatterAndCleaned(t *testing.T) {
+	r := export(t, "---\ntitle: a\u202eb\u0007c\u001bd\u200be\u00adf\u2066g\u0085h\n---\n\n正文\n", nil, 30)
+	if r.Exit != 0 || r.Info.Title != "abcdefgh" {
+		t.Fatalf("exit %d title %q: %s", r.Exit, r.Info.Title, r.Stderr)
+	}
+	r = export(t, "# 第一个标题\n\n正文\n", nil, 30)
+	if r.Exit != 0 || r.Info.Title != "" {
+		t.Fatalf("a title without front matter: %q", r.Info.Title)
+	}
+}
+
+// D31 item 7: a line that only looks like a reference definition is text; a real one (a URL or a path) is dropped. A link
+// inside link text is text, not a second annotation.
+func TestExportReferencesAndNestedLinks(t *testing.T) {
+	md := "[注]: 见附录\n\n[1]: see the appendix\n\n[r]: https://evil.example/x \"t\"\n\n[s]: ./local.md\n\n[<https://evil.example/in>](https://good.example/out)\n\n[<mailto:a@b.c> x](javascript:alert(1))\n"
+	r := export(t, md, nil, 30)
+	if r.Exit != 0 {
+		t.Fatalf("exit %d: %s", r.Exit, r.Stderr)
+	}
+	for _, want := range []string{"[注]: 见附录", "[1]: see the appendix"} {
+		if !strings.Contains(r.Info.Text, want) {
+			t.Errorf("%q was dropped: %q", want, r.Info.Text)
+		}
+	}
+	for _, bad := range []string{"[r]:", "[s]:", "local.md"} {
+		if strings.Contains(r.Info.Text, bad) {
+			t.Errorf("a definition shows: %q", r.Info.Text)
+		}
+	}
+	if len(r.Info.Uris) != 1 || r.Info.Uris[0] != "https://good.example/out" {
+		t.Errorf("annotations %v, want only the outer link", r.Info.Uris)
+	}
+}
+
+// within runs a command of the office image and kills it after d (plus a little), so that a slow one is a failure and not a hang.
+func within(t *testing.T, d time.Duration, args ...string) (int, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), d+time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "python3", args...).CombinedOutput()
+	if err == nil {
+		return 0, string(out)
+	}
+	if ee, ok := err.(*exec.ExitError); ok {
+		return ee.ExitCode(), string(out)
+	}
+	t.Fatal(err)
+	return 0, ""
+}
+
+// The same, rendered: the adversarial inputs end (a PDF, or a refusal) well inside the run's 20 s, and none is killed.
+func TestExportAdversarialInputsRenderInTime(t *testing.T) {
+	rep := func(unit string) string { return strings.Repeat(unit, (250<<10)/len(unit)) }
+	for name, text := range map[string]string{
+		"links": rep("[a]("), "strong": rep("**a "), "comments": rep("<!--"), "scripts": rep("<script>"), "images": rep("![a]("),
+		"one word": rep("abcdefghij"), "code line": "```\n" + strings.Repeat("x", 240000) + "\n```\n", "table cell": "|a|\n|-|\n|" + strings.Repeat("y", 240000) + "|\n",
+		"bullet": "- " + rep("z "), "heading": "# " + strings.Repeat("h", 240000),
+	} {
+		r := export(t, text, nil, 20)
+		if r.Exit == 137 || r.Took > 15*time.Second {
+			t.Errorf("%s: exit %d after %s: %s", name, r.Exit, r.Took, r.Stderr)
+		}
+	}
+}
+
+// D31 item 3: what the pattern leaves over cannot become a live link in the Markdown that is delivered: a placeholder is
+// escaped, every ]( left is escaped, an autolink of another scheme is text, a definition that is only words (or waits for its
+// address on the next line) is no definition, and a line too long to read is made harmless as a whole.
+func TestExportMarkdownLeftoversAreHarmless(t *testing.T) {
+	md := strings.Join([]string{
+		"![a][r](javascript:alert(8))", "",
+		"[[x](https://ok.example)](javascript:alert(9))", "",
+		"<javascript:alert(7)> <file:///etc/passwd> <https://fine.example>", "",
+		"[ref]:", "javascript:alert(6)", "",
+		"[注]: 见附录", "",
+		"[t](<javascript:alert(5)> \"title\")", "",
+		strings.Repeat("长行 ", 500) + "[b](javascript:alert(4)) <img src=x onerror=alert(3)> ![c](/etc/passwd)", "",
+	}, "\n")
+	r := exportMD(t, md, 30)
+	if r.Exit != 0 {
+		t.Fatalf("exit %d: %s", r.Exit, r.Stderr)
+	}
+	live := regexp.MustCompile(`(^|[^\\])\[[^\]\n]*[^\\]\]\((javascript|file:|/etc|<)`) // an unescaped [ ... ]( to somewhere unsafe
+	if live.MatchString(r.MD) {
+		t.Errorf("a live link to somewhere unsafe:\n%.1500s", r.MD)
+	}
+	for _, bad := range []string{"<javascript", "<file:", "<img", "[ref]:", "[注]:"} {
+		if strings.Contains(r.MD, bad) {
+			t.Errorf("the Markdown holds %q:\n%.1500s", bad, r.MD)
+		}
+	}
+	for _, want := range []string{`\[图片：a\]`, "<https://fine.example>", "[x](https://ok.example)", `[ref]\:`, `[注]\: 见附录`} {
+		if !strings.Contains(r.MD, want) {
+			t.Errorf("the Markdown lacks %q:\n%.1500s", want, r.MD)
 		}
 	}
 }

@@ -31,12 +31,12 @@ func TestDocumentExportInTheOfficeProfile(t *testing.T) {
 		c.Limits.OutputBytes = 64 << 10
 	})
 	ctx := context.Background()
-	res, err := m.RunExport(ctx, owner, []byte("---\ntitle: 报价\n---\n\n# 报价单\n\n| 项目 | 价格 |\n|---|---|\n| 住宿 | 600 |\n\n![x](/etc/passwd)\n"))
-	if err != nil || res.Run.ExitCode != 0 || !bytes.HasPrefix(res.PDF, []byte("%PDF-")) {
+	res, err := m.RunExport(ctx, owner, "pdf", []byte("---\ntitle: 报价\n---\n\n# 报价单\n\n| 项目 | 价格 |\n|---|---|\n| 住宿 | 600 |\n\n![x](/etc/passwd)\n"))
+	if err != nil || res.Run.ExitCode != 0 || !bytes.HasPrefix(res.Data, []byte("%PDF-")) {
 		t.Fatalf("%v %+v", err, res.Run)
 	}
-	slow, err := m.RunExport(ctx, owner, []byte(strings.Repeat("[a](", 60000)+"\n"))
-	if err != nil || !slow.Run.TimedOut || slow.PDF != nil {
+	slow, err := m.RunExport(ctx, owner, "pdf", []byte(strings.Repeat("[a](", 60000)+"\n"))
+	if err != nil || !slow.Run.TimedOut || slow.Data != nil {
 		t.Fatalf("%v %+v", err, slow.Run)
 	}
 	if n := m.Count(); n != 0 {

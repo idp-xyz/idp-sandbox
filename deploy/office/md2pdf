@@ -20,6 +20,7 @@ WIDE_TABLE = 9  # columns from which a table turns the pages to landscape
 
 USAGE = """usage: md2pdf IN.md OUT.pdf [--title TITLE] [--landscape]
        md2pdf --export IN.md OUT.pdf
+       md2pdf --export-md IN.md OUT.md
        md2pdf --dump IN.md
 
   Sets headings, paragraphs, lists, tables, fenced code, quotes, rules, links and local PNG or JPEG pictures on A4.
@@ -29,6 +30,8 @@ USAGE = """usage: md2pdf IN.md OUT.pdf [--title TITLE] [--landscape]
   --export     the mode for text a model wrote (document_export): pictures are placeholders and nothing is read from disk, links
                show their address and only http, https and mailto are kept, raw HTML is dropped, at most 50 pages, 200 table rows,
                12 table columns, 6 levels of lists and quotes, 256 KiB of input; the title comes from the front matter only
+  --export-md  the same cleaning, written as Markdown: pictures are placeholders, only http, https and mailto links stay,
+               raw HTML is dropped (and the caps on input size apply); nothing is set as pages
   --dump       print how the Markdown was read, as JSON, and write nothing (--dump --export: as read in the export mode)"""
 
 FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([^`]*)$")
@@ -56,8 +59,17 @@ HTML_TAG = re.compile(
     r"|hr|html|i|iframe|img|input|ins|kbd|label|li|link|main|mark|meta|nav|object|ol|option|p|param|picture|pre|q|s|samp|section|select|small"
     r"|source|span|strike|strong|sub|summary|sup|svg|table|tbody|td|textarea|tfoot|th|thead|tr|tt|u|ul|video|audio|canvas|math|base|template)"
     r"(?:[\s/][^<>\n]*)?/?>", re.I)
-HTML_BLOCK = re.compile(r"<(script|style)\b[^>]*>.*?</\1\s*>", re.I | re.S)
-REFERENCE = re.compile(r"^ {0,3}\[[^\]]+\]:[ \t]*\S.*$")
+LONG_RUN = re.compile(r"\S{100}")  # export mode: a word this long (no space for 100 characters) may break anywhere, as Chinese does
+PARAGRAPH_MAX = 3000  # export mode: a paragraph is set in paragraphs of at most this many characters, a list item, heading or table cell is cut
+LINE_CODE_MAX = 1000  # and a line of code
+INLINE_MAX = 1000  # export mode: text is set (and sanitised) in pieces of at most this many characters, so no pattern is quadratic in the input
+MARKS_MAX = 40  # and a piece with more emphasis marks than this is not styled; with more than 60 brackets or backticks, not parsed
+REFERENCE = re.compile(r"^ {0,3}\[[^\]\n]+\]:")
+REFERENCE_FULL = re.compile(r"^ {0,3}\[[^\]\n]+\]:[ \t]*(<[^>\n]*>|\S+)(?:[ \t]+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?[ \t]*$")
+ASCII_LOWER = {c: c + 32 for c in range(65, 91)}
+AUTOLINK = re.compile(r"<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*)>")
+ANY_TAG = re.compile(r"</?[A-Za-z!?][^<>\n]*>")
+SAFE_AUTOLINK = re.compile(r"<((?:https?://|mailto:)[^>\s]+)>")
 IMAGE_ANY = re.compile(r"!\[([^\]\n]*)\](?:\([^)\n]*\)|\[[^\]\n]*\])?")
 
 
@@ -195,6 +207,15 @@ def list_at(lines, i):
     return {"type": "list", "items": items}, i
 
 
+def closing_hashes(text):
+    """A heading's text without its closing #s (which must follow a space or tab, or be all there is)."""
+    bare = text.rstrip(" \t")
+    body = bare.rstrip("#")
+    if len(body) < len(bare) and (not body or body[-1] in " \t"):
+        return body.rstrip(" \t")
+    return text
+
+
 def parse(lines, depth=0):
     """The blocks of a Markdown text."""
     blocks, para, i = [], [], 0
@@ -225,7 +246,7 @@ def parse(lines, depth=0):
         heading = HEADING.match(line)
         if heading:
             flush()
-            text = re.sub(r"(^|[ \t]+)#+[ \t]*$", "", (heading.group(2) or "").strip()).strip()
+            text = closing_hashes((heading.group(2) or "").strip()).strip()
             blocks.append({"type": "h", "level": len(heading.group(1)), "text": text})
             i += 1
             continue
@@ -267,14 +288,122 @@ def parse(lines, depth=0):
     return blocks
 
 
-def export_text(text):
+def strip_comments(text):
+    """The text without its <!-- ... --> comments, by searching for the markers (a pattern would be quadratic)."""
+    out, i = [], 0
+    while True:
+        a = text.find("<!--", i)
+        b = text.find("-->", a + 4) if a >= 0 else -1
+        if b < 0:
+            break
+        out.append(text[i:a])
+        i = b + 3
+    out.append(text[i:])
+    return "".join(out)
+
+
+def strip_blocks(text, tag):
+    """The text without its <script>...</script> (or <style>) blocks, tags and content. Each search moves forward only, and
+    one that finds nothing ends the work for the tag: no pattern, no rescanning."""
+    low = text.translate(ASCII_LOWER)
+    out, pos, opener, closer = [], 0, "<" + tag, "</" + tag
+    while True:
+        a = low.find(opener, pos)
+        if a < 0:
+            break
+        j = a + len(opener)
+        if j < len(low) and low[j] not in " \t\n/>":  # <scripts>: another tag
+            out.append(text[pos:j])
+            pos = j
+            continue
+        gt = low.find(">", j)
+        close = low.find(closer, gt + 1) if gt >= 0 else -1
+        end = low.find(">", close) if close >= 0 else -1
+        if end < 0:
+            break
+        out.append(text[pos:a])
+        pos = end + 1
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def is_definition(line):
+    """A line that defines a link reference to an address: [name]: https://... or a path. Not [注]: 见附录, which is words."""
+    m = REFERENCE_FULL.match(line)
+    if not m:
+        return False
+    target = m.group(1).strip("<>")
+    return bool(re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", target) or target[:1] in "/.#" or (target.isascii() and ("/" in target or "." in target)))
+
+
+def neutral(line):
+    """A line of markdown that makes no link, image or tag, whatever it holds: for a line too long or too tangled to parse."""
+    return line.replace("&", "&amp;").replace("[", "&#91;").replace("<", "&lt;")
+
+
+def clean_line(line):
+    """One line of Markdown as the export mode lets it through: a picture is a placeholder, a link is kept only when it is
+    http, https or mailto, raw HTML is gone, a line that defines a reference is not one. Code spans are left as written. A line
+    that is long or has many brackets is made harmless as a whole. What it writes can only be a link it has checked: every
+    other ]( is escaped, so a piece left over from a pattern cannot join an earlier [ into a link."""
+    if REFERENCE.match(line):
+        if is_definition(line):
+            return ""
+        line = re.sub(r"^( {0,3}\[[^\]\n]+\]):", r"\1\\:", line, count=1)  # words, but not a definition either
+    if len(line) > INLINE_MAX or line.count("[") > 60 or line.count("`") > 60 or line.count("<") > 60:
+        return neutral(line)
+    out, last = [], 0
+    for m in re.finditer(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", line):
+        out.append(clean_segment(line[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(clean_segment(line[last:]))
+    return "".join(out)
+
+
+def clean_segment(text):
+    kept = []
+
+    def keep(s):
+        kept.append(s)
+        return "\x00%d\x00" % (len(kept) - 1)
+
+    def image(m):
+        alt = " ".join(re.sub(r"[\[\]<>`\\&]", "", m.group(1)).split())
+        return keep("\\[图片：%s\\]" % alt if alt else "\\[图片\\]")
+
+    def link(m):
+        label = SAFE_AUTOLINK.sub(r"\1", m.group(1))
+        url = (m.group(2).strip().split(None, 1) or [""])[0].strip("<>")
+        if not SAFE_URL.match(url) or "\\" in url:
+            return label
+        return keep("[%s](%s)" % (label, url))
+
+    def autolink(m):
+        return keep(m.group(0)) if SAFE_URL.match(m.group(1)) else m.group(1)
+
+    text = IMAGE_ANY.sub(image, text)
+    text = re.sub(r"\[([^\]\n]+)\]\(([^)\n]*)\)", link, text)
+    text = AUTOLINK.sub(autolink, text)
+    text = re.sub(r"<br\s*/?>", lambda m: keep(m.group(0)), text, flags=re.I)
+    text = ANY_TAG.sub("", text)
+    text = text.replace("](", "]\\(")
+    return re.sub(r"\x00(\d+)\x00", lambda m: kept[int(m.group(1))], text)
+
+
+def export_text(text, markdown=False):
     """The text of the export mode before it is parsed: what a script or a style holds, and the lines that define a link
-    reference (which only ever lead somewhere else), are gone. Fenced code is left as it is."""
+    reference (which only ever lead somewhere else), are gone. Fenced code is left as it is. With markdown, every other line
+    is also cleaned (clean_line): the text stays Markdown."""
     out, plain_part, fence = [], [], None
 
     def flush():
-        chunk = HTML_BLOCK.sub("", "\n".join(plain_part))
-        out.extend(line for line in chunk.split("\n") if not REFERENCE.match(line))
+        chunk = strip_blocks(strip_blocks("\n".join(plain_part), "script"), "style")
+        for line in chunk.split("\n"):
+            if markdown:
+                out.append(clean_line(line))
+            elif not is_definition(line):
+                out.append(line)
         del plain_part[:]
 
     for line in text.split("\n"):
@@ -293,8 +422,8 @@ def export_text(text):
     return "\n".join(out)
 
 
-def read(path):
-    """The blocks of the Markdown file and the title its front matter gives, if any."""
+def load(path, markdown=False):
+    """The text of the Markdown file, as it is parsed: UTF-8, newlines made plain, comments out and, in the export mode, cleaned."""
     try:
         with open(path, "rb") as f:
             raw = f.read(EXPORT_INPUT_MAX + 1) if EXPORT else f.read()
@@ -306,9 +435,15 @@ def read(path):
     except UnicodeDecodeError:
         raise Failure(f"{path} is not UTF-8 text")
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
-    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    text = strip_comments(text)
     if EXPORT:
-        text = export_text(text)
+        text = export_text(text, markdown)
+    return text
+
+
+def read(path):
+    """The blocks of the Markdown file and the title its front matter gives, if any."""
+    text = load(path)
     lines = [line.expandtabs(4) for line in text.split("\n")]
     title = ""
     if lines and lines[0].strip() == "---":
@@ -316,14 +451,14 @@ def read(path):
         for end in range(1, min(len(lines), 60)):
             if lines[end].strip() in ("---", "..."):
                 for meta in lines[1:end]:
-                    m = re.match(r"^title:\s*(.+?)\s*$", meta)
+                    m = re.match(r"^title:\s*(.+?)\s*$", meta[:600] if EXPORT else meta)
                     if m:
                         title = m.group(1).strip("\"'")
-                        if EXPORT:  # a title is metadata of the PDF: one line, no control characters, not long
-                            title = "".join(ch for ch in title if ch >= " " and ch != "\x7f")[:200]
+                        if EXPORT:  # a title is metadata of the PDF: one line, no control, bidi or format characters, not long
+                            title = "".join(ch for ch in title if unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co", "Zl", "Zp")).strip()[:200]
                 lines = lines[end + 1:]
                 break
-            if lines[end].strip() and not re.match(r"^([A-Za-z_][\w .-]*:(\s.*)?|\s+\S.*)$", lines[end]):
+            if lines[end].strip() and not re.match(r"^([A-Za-z_][\w .-]*:(\s.*)?|\s+\S.*)$", lines[end][:600] if EXPORT else lines[end]):
                 break
     return parse(lines), title
 
@@ -335,8 +470,34 @@ def esc(text):
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def cut(text, size):
+    """In the export mode, a text cut at size characters (the rest is not set); else the text."""
+    return text[:size] + "…" if EXPORT and len(text) > size else text
+
+
+def pieces(text, size):
+    """The text cut into pieces of at most size characters, at a space or a newline where there is one."""
+    out, i = [], 0
+    while i < len(text):
+        j = min(i + size, len(text))
+        if j < len(text):
+            k = max(text.rfind(" ", i + size // 2, j), text.rfind("\n", i + size // 2, j))
+            j = k + 1 if k > 0 else j
+        out.append(text[i:j])
+        i = j
+    return out
+
+
 def inline(text):
+    if EXPORT and len(text) > INLINE_MAX:
+        return "".join(inline_piece(piece) for piece in pieces(text, INLINE_MAX))
+    return inline_piece(text)
+
+
+def inline_piece(text):
     kept = []
+    many = EXPORT and (text.count("[") > 60 or text.count("<") > 60)  # a piece this tangled shows its brackets as they are
+    plain_marks = EXPORT and (text.count("*") > MARKS_MAX or text.count("_") > MARKS_MAX or text.count("~") > MARKS_MAX)
 
     def keep(markup):
         kept.append(markup)
@@ -357,23 +518,26 @@ def inline(text):
         return keep(esc("[图片：%s]" % alt if alt else "[图片]"))
 
     def shown_link(m):
+        label = SAFE_AUTOLINK.sub(r"\1", m.group(1))  # an address inside link text is text: one link, not two
         """text (url) for http, https and mailto, which click; any other address (javascript:, file:, smb:, data:, a path) is
         not shown and not a link: only the text stays"""
         dest = m.group(2).strip()
         url = (dest.split(None, 1) or [""])[0].strip("<>")
         if not SAFE_URL.match(url):
-            return m.group(1)
-        return (keep('<a href="%s" color="#1a5fb4">' % html.escape(url, quote=True)) + m.group(1) + keep("</a>")
+            return label
+        return (keep('<a href="%s" color="#1a5fb4">' % html.escape(url, quote=True)) + label + keep("</a>")
                 + keep(esc(" (%s)" % url)))
 
     def bare(m):
         return keep('<a href="%s" color="#1a5fb4">%s</a>' % (html.escape(m.group(1), quote=True), esc(m.group(1))))
 
-    text = re.sub(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", code, text)
+    if not (EXPORT and text.count("`") > 60):
+        text = re.sub(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", code, text)
     text = re.sub(r"\\([!-/:-@\[-`{-~])", lambda m: keep(esc(m.group(1))), text)
     if EXPORT:
-        text = IMAGE_ANY.sub(shown_image, text)  # any picture, in any notation: a placeholder
-        text = re.sub(r"\[([^\]\n]+)\]\(([^)\n]*)\)", shown_link, text)
+        if not many:
+            text = IMAGE_ANY.sub(shown_image, text)  # any picture, in any notation: a placeholder
+            text = re.sub(r"\[([^\]\n]+)\]\(([^)\n]*)\)", shown_link, text)
     else:
         text = re.sub(r'!\[([^\]]*)\]\(\s*<?[^)\s>]+>?(?:\s+"[^"]*")?\s*\)', lambda m: keep(esc("[%s]" % (m.group(1) or "picture"))), text)
         text = re.sub(r'\[([^\]]+)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)', link, text)
@@ -382,6 +546,8 @@ def inline(text):
     if EXPORT:
         text = HTML_TAG.sub("", text)  # raw HTML is dropped: the tag, not the words between
     text = esc(text)
+    if plain_marks:
+        return re.sub(r"\x00(\d+)\x00", lambda m: kept[int(m.group(1))], text.replace("\n", "<br/>"))
     text = re.sub(r"(\*\*\*|___)(?=\S)(.+?)(?<=\S)\1", r"<b>\2</b>", text)
     text = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"<b>\1</b>", text)
     text = re.sub(r"(?<![\w_])__(?=\S)(.+?)(?<=\S)__(?![\w_])", r"<b>\1</b>", text)
@@ -466,7 +632,7 @@ def render(blocks, out, title, sideways, base):
         return derived[key]
 
     def paragraph(text, style, bullet=None):
-        if any(wide(ch) for ch in text):
+        if any(wide(ch) for ch in text) or (EXPORT and LONG_RUN.search(text)):
             style = variant(style, wordWrap="CJK")  # break between any two characters, by the rules for Chinese
         try:
             return Paragraph(inline(text), style, bulletText=bullet)
@@ -489,6 +655,8 @@ def render(blocks, out, title, sideways, base):
     def code(text, room):
         # one row a line, so that a long listing breaks across pages with its background
         text = "".join(ch for ch in text if ch == "\n" or ch >= " ")
+        if EXPORT:
+            text = "\n".join(line[:LINE_CODE_MAX] for line in text.split("\n"))
         face, size, lead = ("Courier" if text.isascii() else FONT), 8.5, 12
         lines = [piece for line in text.split("\n") for piece in fit(line, face, size, room - 16)]
         block = Table([[""]] + [[line] for line in lines] + [[""]], colWidths=[room], rowHeights=[4] + [lead] * len(lines) + [4],
@@ -503,7 +671,7 @@ def render(blocks, out, title, sideways, base):
         columns = len(block["header"])
         size = 9.5 if columns <= 6 else 9 if columns <= 8 else 8 if columns <= 12 else 7
         lead, pad = size * 1.45, 4
-        source = [block["header"]] + block["rows"]
+        source = [[cut(cell, 1500) for cell in row] for row in [block["header"]] + block["rows"]]
         marks = [[inline(cell) for cell in row] for row in source]
         shown = [[plain(mark) for mark in row] for row in marks]
 
@@ -587,10 +755,15 @@ def render(blocks, out, title, sideways, base):
         for block in blocks:
             kind = block["type"]
             if kind == "h" and block["text"]:
-                yield paragraph(block["text"], variant(heads[min(block["level"], 4)], leftIndent=indent))
+                yield paragraph(cut(block["text"], 500), variant(heads[min(block["level"], 4)], leftIndent=indent))
             elif kind == "p":
                 alone = None if EXPORT else PICTURE.match(block["text"])
-                yield picture(alone.group(1), alone.group(2), room) if alone else paragraph(block["text"], base_style)
+                if alone:
+                    yield picture(alone.group(1), alone.group(2), room)
+                else:
+                    parts = pieces(block["text"], PARAGRAPH_MAX) if EXPORT else [block["text"]]
+                    for k, part in enumerate(parts):
+                        yield paragraph(part, base_style if k == len(parts) - 1 else variant(base_style, spaceAfter=0))
             elif kind == "code":
                 yield code(block["text"], room)
             elif kind == "hr":
@@ -610,7 +783,7 @@ def render(blocks, out, title, sideways, base):
                     last = k == len(block["items"]) - 1
                     style = variant(base_style, leftIndent=at + gutter[item["level"]], bulletIndent=at, bulletFontName=FONT,
                                     bulletFontSize=size, spaceAfter=7 if last else 2)
-                    yield paragraph(item["text"], style, bullet=mark)
+                    yield paragraph(cut(item["text"], PARAGRAPH_MAX), style, bullet=mark)
 
     story = list(flow(blocks))
     if not story:
@@ -660,9 +833,12 @@ def main(argv):
     parser.add_argument("--landscape", action="store_true")
     parser.add_argument("--dump", action="store_true")
     parser.add_argument("--export", action="store_true")
+    parser.add_argument("--export-md", dest="export_md", action="store_true")
     try:
         args = parser.parse_args(argv[1:])
-        if len(args.files) != (1 if args.dump else 2) or (args.export and (args.title is not None or args.landscape)):
+        if args.export_md:
+            args.export = True
+        if len(args.files) != (1 if args.dump else 2) or (args.export and (args.title is not None or args.landscape)) or (args.export_md and (args.dump or args.files[0:1] == [])):
             raise Failure("usage")
     except Failure:
         print(USAGE, file=sys.stderr)
@@ -672,13 +848,21 @@ def main(argv):
     source = args.files[0]
     part = ""
     try:
+        if args.export_md:
+            text = load(source, markdown=True)
+            part = args.files[1] + ".part"
+            with open(part, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(part, args.files[1])
+            print(f"wrote {args.files[1]}: {len(text.encode('utf-8'))} bytes")
+            return 0
         blocks, title = read(source)
         if args.dump:
             print(json.dumps(dumped(blocks), ensure_ascii=False, indent=1))
             return 0
         out = args.files[1]
         first = next((plain(inline(b["text"])) for b in blocks if b["type"] == "h" and b["text"]), "")
-        title = args.title or title or first or os.path.splitext(os.path.basename(source))[0]
+        title = title if EXPORT else args.title or title or first or os.path.splitext(os.path.basename(source))[0]
         widest = max((len(t["header"]) for t in tables(blocks)), default=0)
         sideways = args.landscape or widest >= WIDE_TABLE
         if os.path.dirname(out):

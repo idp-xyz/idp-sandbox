@@ -41,14 +41,26 @@ func decode(args map[string]json.RawMessage, into any) error {
 	return nil
 }
 
-// failure turns an error into a tool error the model can act on; internals stay in the log.
+// failure turns an error into a tool error the model can act on; internals stay in the log. A refusal that is about the
+// sandbox being busy or full carries structuredContent.errorCode (busy, capacity, rate_limited) beside its text, because
+// idp-host's loop guard keys on the code and must not count these as the model's mistake; the text is unchanged.
 func failure(err error) mcp.Result {
 	switch {
-	case errors.Is(err, sandbox.ErrNotFound), errors.Is(err, sandbox.ErrBusy), errors.Is(err, sandbox.ErrCapacity),
-		errors.Is(err, sandbox.ErrInvalid), errors.Is(err, sandbox.ErrOwnerQuota), errors.Is(err, sandbox.ErrNoCaller), errors.Is(err, sandbox.ErrNoEgress), errors.Is(err, sandbox.ErrFileTooLarge), errors.Is(err, sandbox.ErrNoFile):
+	case errors.Is(err, sandbox.ErrBusy):
+		return refused(err, "busy")
+	case errors.Is(err, sandbox.ErrCapacity), errors.Is(err, sandbox.ErrOwnerQuota), errors.Is(err, sandbox.ErrExportBusy):
+		return refused(err, "capacity")
+	case errors.Is(err, sandbox.ErrRateLimited):
+		return refused(err, "rate_limited")
+	case errors.Is(err, sandbox.ErrNotFound),
+		errors.Is(err, sandbox.ErrInvalid), errors.Is(err, sandbox.ErrNoCaller), errors.Is(err, sandbox.ErrNoEgress), errors.Is(err, sandbox.ErrFileTooLarge), errors.Is(err, sandbox.ErrNoFile):
 		return mcp.Result{Text: err.Error(), IsError: true}
 	}
 	return mcp.Result{Text: "the sandbox failed to complete the request", IsError: true}
+}
+
+func refused(err error, code string) mcp.Result {
+	return mcp.Result{Text: err.Error(), IsError: true, Structured: map[string]any{"errorCode": code}}
 }
 
 func (a *api) wrap(name string, f func(ctx context.Context, owner string, args map[string]json.RawMessage) (mcp.Result, string)) func(*http.Request, map[string]json.RawMessage) mcp.Result {

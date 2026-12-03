@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -172,6 +173,10 @@ func TestExportName(t *testing.T) {
 		{"\u202e\u200b", ".pdf", "document.pdf"},
 		{"..", ".md", "document.md"},
 		{"报价单-修订.docx", ".pdf", "报价单-修订.pdf"},
+		{"a\u2061b\u2064c\u206ad\u206fe", ".pdf", "abcde.pdf"},         // invisible operators, deprecated format characters
+		{"a\u00adb\u180ec\ufff9d\ufffbe", ".pdf", "abcde.pdf"},         // soft hyphen, Mongolian vowel separator, interlinear annotation
+		{"a\U000e0041b\U000e007fc\U000e0001d", ".pdf", "abcd.pdf"},     // tag characters
+		{"a\u0600b\u070fc\u200cd\u200de\u061cf", ".pdf", "abcdef.pdf"}, // Arabic number signs, joiners, the Arabic letter mark
 	} {
 		if got := ExportName(c.in, c.ext); got != c.want {
 			t.Errorf("ExportName(%q, %q) = %q, want %q", c.in, c.ext, got, c.want)
@@ -183,5 +188,17 @@ func TestExportName(t *testing.T) {
 	}
 	if got := ExportName(strings.Repeat("a", 500), ".md"); len(got) != 120 || !strings.HasSuffix(got, ".md") {
 		t.Errorf("%d bytes", len(got))
+	}
+}
+
+// Every character of the Unicode category Cf is stripped, whatever the list says.
+func TestExportNameStripsEveryFormatCharacter(t *testing.T) {
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if !unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if got := ExportName("a"+string(r)+"b", ".pdf"); got != "ab.pdf" {
+			t.Fatalf("U+%04X is kept: %q", r, got)
+		}
 	}
 }

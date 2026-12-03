@@ -41,7 +41,7 @@ func exportTool(a *api, m *sandbox.Manager, fc *files.Client) mcp.Tool {
 			"markdown": map[string]any{"type": "string", "minLength": 1, "maxLength": sandbox.ExportInputMax, "format": "idp-member-text",
 				"description": "The document, as Markdown (headings, paragraphs, lists, tables, code, quotes, links). Pictures and HTML are not carried over; a title can go in front matter (title: ...)."},
 			"target": map[string]any{"type": "string", "minLength": 1, "maxLength": 8192, "format": "idp-delivery", "description": "output"},
-			"name":   map[string]any{"type": "string", "minLength": 1, "maxLength": 200, "description": "The file name the member sees, for example 季度报告. The extension is set from format."},
+			"name":   map[string]any{"type": "string", "minLength": 1, "maxLength": 200, "format": "idp-member-text", "description": "The file name the member sees, for example 季度报告. The extension is set from format."},
 			"format": map[string]any{"type": "string", "enum": []string{"pdf", "md"}, "description": "pdf (default) or md (the Markdown itself, as a .md file)."},
 		}, "markdown", "target", "name"),
 		Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
@@ -75,17 +75,13 @@ func exportTool(a *api, m *sandbox.Manager, fc *files.Client) mcp.Tool {
 			case in.Markdown == "" || !utf8.ValidString(in.Markdown):
 				return exportFailure(codeInvalid, "markdown must be non-empty UTF-8 text"), detail
 			}
-			if err := m.AdmitExport(owner); err != nil {
-				if errors.Is(err, sandbox.ErrRateLimited) {
-					return exportFailure(codeRateLimited, err.Error()), detail
-				}
-				return exportFailure(codeInvalid, err.Error()), detail
-			}
 			name := files.ExportName(in.Name, ext)
 			data := []byte(in.Markdown)
-			if ext == ".pdf" {
-				res, err := m.RunExport(ctx, owner, data)
+			{
+				res, err := m.RunExport(ctx, owner, strings.TrimPrefix(ext, "."), data)
 				switch {
+				case errors.Is(err, sandbox.ErrRateLimited):
+					return exportFailure(codeRateLimited, err.Error()), detail
 				case errors.Is(err, sandbox.ErrExportBusy):
 					return exportFailure(codeCapacity, err.Error()), detail
 				case errors.Is(err, sandbox.ErrInvalid), errors.Is(err, sandbox.ErrNoCaller):
@@ -97,15 +93,15 @@ func exportTool(a *api, m *sandbox.Manager, fc *files.Client) mcp.Tool {
 				detail += fmt.Sprintf(" exit=%d ms=%d", res.Run.ExitCode, res.Run.Duration.Milliseconds())
 				switch {
 				case res.Run.TimedOut:
-					return exportFailure(codeTimeout, "making the PDF took too long; shorten the document (fewer or smaller tables, less text)"), detail
+					return exportFailure(codeTimeout, "making the document took too long; shorten the document (fewer or smaller tables, less text)"), detail
 				case res.Run.ExitCode == 3:
 					return exportFailure(codeTooLarge, fmt.Sprintf("the Markdown is larger than %d KiB; shorten it", sandbox.ExportInputMax>>10)), detail
 				case res.Run.ExitCode == 4:
 					return exportFailure(codeTooLarge, "the document would run to more than 50 pages; shorten it or split it into several documents"), detail
-				case res.Run.ExitCode != 0 || res.Run.OOMKilled || len(res.PDF) == 0:
-					return exportFailure(codeRenderFailed, "the PDF could not be made from this Markdown"+firstLine(res.Run.Stderr)), detail
+				case res.Run.ExitCode != 0 || res.Run.OOMKilled || len(res.Data) == 0:
+					return exportFailure(codeRenderFailed, "the document could not be made from this Markdown"+firstLine(res.Run.Stderr)), detail
 				}
-				data = res.PDF
+				data = res.Data
 			}
 			out, detail, code := a.deliveredFile(ctx, fc, in.Target, name, data, detail)
 			if code != "" {
