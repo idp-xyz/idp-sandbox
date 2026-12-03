@@ -511,7 +511,7 @@ func TestExportMarkdownLeftoversAreHarmless(t *testing.T) {
 		"[ref]:", "javascript:alert(6)", "",
 		"[注]: 见附录", "",
 		"[t](<javascript:alert(5)> \"title\")", "",
-		strings.Repeat("长行 ", 500) + "[b](javascript:alert(4)) <img src=x onerror=alert(3)> ![c](/etc/passwd)", "",
+		strings.Repeat("长行 ", 500) + "[b](file:///x) <img src=x onerror=alert(3)> ![c](/etc/passwd)", "",
 	}, "\n")
 	r := exportMD(t, md, 30)
 	if r.Exit != 0 {
@@ -520,6 +520,9 @@ func TestExportMarkdownLeftoversAreHarmless(t *testing.T) {
 	live := regexp.MustCompile(`(^|[^\\])\[[^\]\n]*[^\\]\]\((javascript|file:|/etc|<)`) // an unescaped [ ... ]( to somewhere unsafe
 	if live.MatchString(r.MD) {
 		t.Errorf("a live link to somewhere unsafe:\n%.1500s", r.MD)
+	}
+	if regexp.MustCompile(`[^\\]\]\(javascript`).MatchString(r.MD) { // not even a piece of one is left to join an earlier [
+		t.Errorf("a ](javascript is left:\n%.1500s", r.MD)
 	}
 	for _, bad := range []string{"<javascript", "<file:", "<img", "[ref]:", "[注]:"} {
 		if strings.Contains(r.MD, bad) {
