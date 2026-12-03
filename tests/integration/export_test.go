@@ -35,9 +35,14 @@ func TestDocumentExportInTheOfficeProfile(t *testing.T) {
 	if err != nil || res.Run.ExitCode != 0 || !bytes.HasPrefix(res.Data, []byte("%PDF-")) {
 		t.Fatalf("%v %+v", err, res.Run)
 	}
+	// what once backtracked for minutes (D33) is read in pieces now: a refusal or a PDF, inside the limit
 	slow, err := m.RunExport(ctx, owner, "pdf", []byte(strings.Repeat("[a](", 60000)+"\n"))
-	if err != nil || !slow.Run.TimedOut || slow.Data != nil {
+	if err != nil || slow.Run.TimedOut {
 		t.Fatalf("%v %+v", err, slow.Run)
+	}
+	md, err := m.RunExport(ctx, owner, "md", []byte("![x](/etc/passwd) [a](javascript:alert(1)) <img src=x>\n"))
+	if err != nil || md.Run.ExitCode != 0 || strings.Contains(string(md.Data), "passwd") || strings.Contains(string(md.Data), "javascript") || strings.Contains(string(md.Data), "<img") {
+		t.Fatalf("%v %+v %q", err, md.Run, md.Data)
 	}
 	if n := m.Count(); n != 0 {
 		t.Fatalf("%d workspaces counted", n)
