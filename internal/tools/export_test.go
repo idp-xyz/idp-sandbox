@@ -72,8 +72,14 @@ func (b *expBE) Run(_ context.Context, s sandbox.RunSpec) (sandbox.RunResult, er
 	b.runs = append(b.runs, s)
 	b.mu.Unlock()
 	if b.entered != nil {
-		b.entered <- struct{}{}
-		<-b.gate
+		select {
+		case b.entered <- struct{}{}:
+		case <-time.After(3 * time.Second):
+		}
+		select {
+		case <-b.gate:
+		case <-time.After(3 * time.Second):
+		}
 	}
 	if b.run != nil {
 		return b.run(s, b)
@@ -373,7 +379,7 @@ func TestExportDoesNotUseTheMembersQuotaAndIsRateLimited(t *testing.T) {
 // Capacity: when the export pool is full the answer is errorCode capacity, and the pool is free again afterwards.
 func TestExportPoolFullIsCapacity(t *testing.T) {
 	r := newRig(t, true, func(c *sandbox.Config) { c.MaxExports = 1 })
-	r.be.entered, r.be.gate = make(chan struct{}), make(chan struct{})
+	r.be.entered, r.be.gate = make(chan struct{}, 4), make(chan struct{})
 	done := make(chan map[string]any)
 	go func() { done <- r.export(t, "bob", map[string]any{"markdown": "x", "name": "n"}) }()
 	select {
