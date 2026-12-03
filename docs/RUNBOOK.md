@@ -10,6 +10,7 @@
 - 工具：`sandbox_create`、`sandbox_run`（`python` / `shell`）、`sandbox_write_file`、`sandbox_read_file`、`sandbox_list_files`、`sandbox_delete`。经网关时带目标名前缀（`sandbox__sandbox_run`）。
 - 工具的 schema 变了（例如启用出口、改限额，或升级到 `language` 的说明有变化的版本：ADR-0001 D16、D17 在 `office` 的说明里加了 `sheetskel`、`pdftext`、`md2pdf`；D23 曾把说明里的 `sheetskel` 换成 `sheetmap`、`sheetcheck`，2026-11-20 又改回 `sheetskel`，与改回的 skill 一致：已经带着那一版说明（提交 da86df8）的部署，要对沙箱服务器再 `discover`、评审、重新发布 Release，网关才会回到 `sheetskel`；没带过那一版的不受影响）→ 网关钉住的目录会漂移，要对服务器重新 `discover`、评审、重新发布 Release。只换 office 运行镜像不改 schema，不需要这一步。
 - **D25（2026-11-25）又改了 `office` 的说明**：多了 `ooxml2md` 与 `pdftext --markdown`。已经在运行的部署，升级沙箱后要按同样的步骤重新 discover、评审、发布；在那之前网关的漂移检查会把 `sandbox_run` 判为漂移。
+- **D26（2026-12-03）`document_export`**：设 `IDP_SANDBOX_DOCUMENT_EXPORT=1` 才多出这个工具，默认关，关着时目录与此前逐字节相同。启用等于工具目录多了一项：平台要在同一个时段里重新 discover、四眼评审、授权、发布，发布件的允许列表写精确的工具名（`sandbox__document_export`），不用通配；在那之前网关的漂移检查会把所有沙箱工具拦住。`mcp_setup.py` 要有条件地授权它。
 - 启用出口还会把 `sandbox_run` 的注解 `openWorldHint` 从 `false` 改成 `true`（平台 ADR-0003 D7：能连外面就如实说能连外面）。注解也在钉住的目录里：idp-mcp 的 `federation.NormalizeTools` 保留工具的每个字段（含 `annotations`），Release 的快照摘要和网关的漂移检查（`CheckDrift`，默认每分钟一次）都用同一份规范化后的目录算摘要，`TestDigestChangesWhenMeaningChanges` 就覆盖了注解变化会改摘要。所以只改注解与改 schema 一样：网关会报 `DRIFTED`，`driftAction` 为默认的 `block` 时对该服务器的所有调用被拒绝。运维要做的：先对服务器 `POST /api/v1/servers/{id}/discover` 重新发现，评审新旧快照的差别（这里应当只有 `network` 枚举与 `openWorldHint`），再发布新的 Release；在 Release 生效前这个服务器处于封锁状态，服务一滚动、Release 还没换，两边就不一致，所以启用出口要和重新发现、发布 Release 排在同一个窗口里（`driftAction: report` 的网关只报告不封锁）。反过来关闭出口也一样。
 
 ## 2. 两种后端
@@ -42,6 +43,8 @@
 | `IDP_SANDBOX_FILES_URL` | Workspace 的内部文件端点（例 `http://workspace:8560/internal/v1/files`）；设了才有 `sandbox_import_file` / `sandbox_export_file`（ADR-0001 D15）。两个后端都支持：Docker 走附着流；Kubernetes 把文件切成 ConfigMap 写进去、分段以 base64 从 Pod 日志读回来（D19），服务还要能出站到这个端点（`deploy/kubernetes/networkpolicy.yaml` 里注释掉的那条）| 无（不搬文件）|
 | `IDP_SANDBOX_NETWORK_CHECK` | Kubernetes 后端启动时的网络探测（D20）：`enforce` 发现与运行同标签的 Pod 能连到 API 服务器就拒绝启动；`warn` 只记日志；`off` 不查 | `enforce` |
 | `IDP_SANDBOX_TRANSFER_MB` | 搬进搬出的单个文件上限，不得大于 `IDP_SANDBOX_WORKSPACE_MB` | 25 |
+| `IDP_SANDBOX_DOCUMENT_EXPORT` | `1` 才提供 `document_export`（ADR-0001 D26）；需要 `IDP_SANDBOX_FILES_URL` 与 office 镜像，缺一个服务拒绝启动 | 关 |
+| `IDP_SANDBOX_MAX_EXPORTS` / `_EXPORTS_PER_MINUTE` | 导出工作区的专用池（不占成员的名额，D27）/ 每个成员每分钟的导出次数 | 4 / 6 |
 | `IDP_SANDBOX_RUNTIME` | Docker：OCI 运行时（`runsc`、`kata`）| 守护进程默认 |
 | `IDP_SANDBOX_RUNTIME_CLASS` | Kubernetes：RuntimeClass | 无 |
 | `IDP_SANDBOX_EGRESS_PROXY` / `_EGRESS_PORT` | 出口代理与端口；设了才有 `network: egress`。Docker 后端是代理的容器名；Kubernetes 后端是代理 Service 的 DNS 名（或 cluster IP），服务每次运行前解析它 | 关 |
