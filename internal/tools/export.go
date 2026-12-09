@@ -22,7 +22,7 @@ const (
 	codeRateLimited    = "rate_limited"    // more than the exports per minute a member may make
 	codeCapacity       = "capacity"        // the export pool is full
 	codeRenderFailed   = "render_failed"   // md2pdf failed
-	codeTimeout        = "timeout"         // md2pdf ran past the time limit
+	codeRenderTimeout  = "render_timeout"  // md2pdf ran past the time limit: the same input does it again, so the HOST counts it
 	codeFileRefused    = "file_refused"    // the file did not pass files.Check
 	codeDeliveryFailed = "delivery_failed" // the Workspace did not take the file
 )
@@ -36,13 +36,12 @@ func exportFailure(code, text string) mcp.Result {
 // image, one fixed command, no network; the delivery is sandbox_export_file's (deliveredFile).
 func exportTool(a *api, m *sandbox.Manager, fc *files.Client) mcp.Tool {
 	return mcp.Tool{Name: "document_export",
-		Description: fmt.Sprintf("Make a document for the member from Markdown and deliver it: a PDF (default) or the Markdown itself as a .md file. Set target to output. One call does it all; there is no workspace to manage. Headings, paragraphs, lists, tables, code and quotes are set; a title can be given in front matter (title: ...). Pictures become a [图片：alt] placeholder and raw HTML is dropped; links show their address, and only http, https and mailto are kept. At most %d KiB of Markdown and 50 pages; Chinese is set in Noto Sans SC, and Arabic, Hebrew and emoji are not supported. name is the file name the member sees (its extension is set for you). At most 6 documents per minute.", sandbox.ExportInputMax>>10),
+		Description: fmt.Sprintf("Make a PDF document for the member from Markdown and deliver it. Set target to output. One call does it all; there is no workspace to manage. Headings, paragraphs, lists, tables, code and quotes are set; a title can be given in front matter (title: ...). Pictures become a [图片：alt] placeholder and raw HTML is dropped; links show their address, and only http, https and mailto are kept. At most %d KiB of Markdown and 50 pages; Chinese is set in Noto Sans SC, and Arabic, Hebrew and emoji are not supported. name is the file name the member sees (its extension is set for you). At most 6 documents per minute.", sandbox.ExportInputMax>>10),
 		InputSchema: obj(map[string]any{
 			"markdown": map[string]any{"type": "string", "minLength": 1, "maxLength": sandbox.ExportInputMax, "format": "idp-member-text",
 				"description": "The document, as Markdown (headings, paragraphs, lists, tables, code, quotes, links). Pictures and HTML are not carried over; a title can go in front matter (title: ...)."},
 			"target": map[string]any{"type": "string", "minLength": 1, "maxLength": 8192, "format": "idp-delivery", "description": "output"},
-			"name":   map[string]any{"type": "string", "minLength": 1, "maxLength": 200, "format": "idp-member-text", "description": "The file name the member sees, for example 季度报告. The extension is set from format."},
-			"format": map[string]any{"type": "string", "enum": []string{"pdf", "md"}, "description": "pdf (default) or md (the Markdown itself, as a .md file)."},
+			"name":   map[string]any{"type": "string", "minLength": 1, "maxLength": 200, "format": "idp-member-text", "description": "The file name the member sees, for example 季度报告. The extension .pdf is set for you."},
 		}, "markdown", "target", "name"),
 		Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
 		Call: a.wrap("document_export", func(ctx context.Context, owner string, args map[string]json.RawMessage) (mcp.Result, string) {
@@ -50,7 +49,6 @@ func exportTool(a *api, m *sandbox.Manager, fc *files.Client) mcp.Tool {
 				Markdown string `json:"markdown"`
 				Target   string `json:"target"`
 				Name     string `json:"name"`
-				Format   string `json:"format"`
 			}
 			if err := decode(args, &in); err != nil {
 				return exportFailure(codeInvalid, err.Error()), ""
@@ -61,14 +59,6 @@ func exportTool(a *api, m *sandbox.Manager, fc *files.Client) mcp.Tool {
 				return exportFailure(codeNoDelivery, err.Error()), detail + " ticket=refused"
 			}
 			ext := ".pdf"
-			switch in.Format {
-			case "", "pdf":
-			case "md":
-				ext = ".md"
-			default:
-				return exportFailure(codeInvalid, "format must be pdf or md"), detail
-			}
-			detail += " format=" + strings.TrimPrefix(ext, ".")
 			switch {
 			case len(in.Markdown) > sandbox.ExportInputMax:
 				return exportFailure(codeTooLarge, fmt.Sprintf("the Markdown is larger than %d KiB; shorten it or split it into several documents", sandbox.ExportInputMax>>10)), detail
@@ -78,7 +68,7 @@ func exportTool(a *api, m *sandbox.Manager, fc *files.Client) mcp.Tool {
 			name := files.ExportName(in.Name, ext)
 			data := []byte(in.Markdown)
 			{
-				res, err := m.RunExport(ctx, owner, strings.TrimPrefix(ext, "."), data)
+				res, err := m.RunExport(ctx, owner, data)
 				switch {
 				case errors.Is(err, sandbox.ErrRateLimited):
 					return exportFailure(codeRateLimited, err.Error()), detail
@@ -93,7 +83,7 @@ func exportTool(a *api, m *sandbox.Manager, fc *files.Client) mcp.Tool {
 				detail += fmt.Sprintf(" exit=%d ms=%d", res.Run.ExitCode, res.Run.Duration.Milliseconds())
 				switch {
 				case res.Run.TimedOut:
-					return exportFailure(codeTimeout, "making the document took too long; shorten the document (fewer or smaller tables, less text)"), detail
+					return exportFailure(codeRenderTimeout, "making the document took too long; shorten the document (fewer or smaller tables, less text)"), detail
 				case res.Run.ExitCode == 3:
 					return exportFailure(codeTooLarge, fmt.Sprintf("the Markdown is larger than %d KiB; shorten it", sandbox.ExportInputMax>>10)), detail
 				case res.Run.ExitCode == 4:

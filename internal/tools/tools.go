@@ -48,7 +48,9 @@ func failure(err error) mcp.Result {
 	switch {
 	case errors.Is(err, sandbox.ErrBusy):
 		return refused(err, "busy")
-	case errors.Is(err, sandbox.ErrCapacity), errors.Is(err, sandbox.ErrOwnerQuota), errors.Is(err, sandbox.ErrExportBusy):
+	case errors.Is(err, sandbox.ErrOwnerQuota):
+		return refused(err, "owner_quota") // the member's own limit: it takes the member's action (delete one), so it is not a transient wait
+	case errors.Is(err, sandbox.ErrCapacity), errors.Is(err, sandbox.ErrExportBusy):
 		return refused(err, "capacity")
 	case errors.Is(err, sandbox.ErrRateLimited):
 		return refused(err, "rate_limited")

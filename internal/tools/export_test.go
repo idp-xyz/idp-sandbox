@@ -86,11 +86,7 @@ func (b *expBE) Run(_ context.Context, s sandbox.RunSpec) (sandbox.RunResult, er
 	}
 	b.mu.Lock()
 	in := b.files[s.Workspace+"/in.md"]
-	if len(s.Cmd) > 1 && s.Cmd[1] == "--export-md" {
-		b.files[s.Workspace+"/out.md"] = append([]byte("sanitised: "), in...)
-	} else {
-		b.files[s.Workspace+"/out.pdf"] = append([]byte("%PDF-1.4 fake "), in...)
-	}
+	b.files[s.Workspace+"/out.pdf"] = append([]byte("%PDF-1.4 fake "), in...)
 	b.mu.Unlock()
 	return sandbox.RunResult{Stdout: "wrote /work/out.pdf", Duration: time.Millisecond}, nil
 }
@@ -210,8 +206,7 @@ func TestExportSchemaAndAnnotations(t *testing.T) {
 	wantSchema := `{"type":"object","additionalProperties":false,"required":["markdown","target","name"],"properties":{
 	  "markdown":{"type":"string","minLength":1,"maxLength":262144,"format":"idp-member-text","description":"The document, as Markdown (headings, paragraphs, lists, tables, code, quotes, links). Pictures and HTML are not carried over; a title can go in front matter (title: ...)."},
 	  "target":{"type":"string","minLength":1,"maxLength":8192,"format":"idp-delivery","description":"output"},
-	  "name":{"type":"string","minLength":1,"maxLength":200,"format":"idp-member-text","description":"The file name the member sees, for example 季度报告. The extension is set from format."},
-	  "format":{"type":"string","enum":["pdf","md"],"description":"pdf (default) or md (the Markdown itself, as a .md file)."}}}`
+	  "name":{"type":"string","minLength":1,"maxLength":200,"format":"idp-member-text","description":"The file name the member sees, for example 季度报告. The extension .pdf is set for you."}}}`
 	var want any
 	if err := json.Unmarshal([]byte(wantSchema), &want); err != nil {
 		t.Fatal(err)
@@ -324,29 +319,21 @@ func TestExportWithoutATicketIsTheSameRefusalAsExportFile(t *testing.T) {
 	}
 }
 
-// format md goes through the same sanitiser as the PDF (md2pdf --export-md, one more fixed argv), then is delivered as
-// a .md file from the same delivery path; the model's markdown is never delivered as it came.
-func TestExportMarkdownRunsTheSameSanitiser(t *testing.T) {
+// D39: there is no md export (line-wise cleaning of Markdown can be got round by a reader that parses blocks): the schema
+// has no format, and a call that names one is refused as invalid_input before anything is made.
+func TestExportHasNoMarkdownFormat(t *testing.T) {
 	r := newRig(t, true, nil)
-	md := "# 标题\n\n![x](/etc/passwd) <script>x</script>\n"
-	res := r.export(t, "bob", map[string]any{"markdown": md, "name": "笔记.pdf", "format": "md"})
-	if res["isError"] != nil {
-		t.Fatalf("%v", res)
+	for _, f := range []string{"md", "pdf", "docx"} {
+		res := r.export(t, "bob", map[string]any{"markdown": "# x", "name": "n", "format": f})
+		if res["isError"] != true || codeOf(res) != "invalid_input" {
+			t.Errorf("format %q: %v", f, res)
+		}
 	}
-	if string(r.ws.delivered) != "sanitised: "+md || r.ws.name != "笔记.md" {
-		t.Errorf("delivered %q as %q", r.ws.delivered, r.ws.name)
+	if r.be.runCount() != 0 || len(r.be.created) != 0 || r.ws.delivered != nil {
+		t.Errorf("something was made: runs %d created %v", r.be.runCount(), r.be.created)
 	}
-	if len(r.be.runs) != 1 || !reflect.DeepEqual(r.be.runs[0].Cmd, []string{"md2pdf", "--export-md", "/work/in.md", "/work/out.md"}) || r.be.runs[0].Egress {
-		t.Fatalf("runs %+v", r.be.runs)
-	}
-	if !reflect.DeepEqual(r.be.runs[0].Cmd, sandbox.ExportArgvFor("md")) {
-		t.Error("not the package's constant")
-	}
-	if len(r.be.live) != 0 {
-		t.Errorf("workspaces left: %v", r.be.live)
-	}
-	if res["structuredContent"].(map[string]any)["deliveredFile"].(map[string]any)["mediaType"] != "text/markdown" {
-		t.Errorf("%v", res)
+	if props := toolNames(t, r.ts); strings.Contains(props, "export-md") || strings.Contains(props, `"enum":["pdf","md"]`) {
+		t.Error("the catalog mentions an md format")
 	}
 }
 
@@ -375,9 +362,6 @@ func TestExportDoesNotUseTheMembersQuotaAndIsRateLimited(t *testing.T) {
 	}
 	if r.be.runCount() != runs {
 		t.Error("the refused export still ran")
-	}
-	if res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n", "format": "md"}); codeOf(res) != "rate_limited" {
-		t.Errorf("a .md export is not counted: %v", res)
 	}
 	if res := r.export(t, "carol", map[string]any{"markdown": "x", "name": "n"}); res["isError"] != nil {
 		t.Errorf("another member is limited: %v", res)
@@ -432,7 +416,7 @@ func TestExportErrorCodes(t *testing.T) {
 		}, map[string]any{"markdown": "x"}, "too_large"},
 		{"timeout", func(sandbox.RunSpec, *expBE) (sandbox.RunResult, error) {
 			return sandbox.RunResult{ExitCode: 137, TimedOut: true}, nil
-		}, map[string]any{"markdown": "x"}, "timeout"},
+		}, map[string]any{"markdown": "x"}, "render_timeout"},
 		{"killed for memory", func(sandbox.RunSpec, *expBE) (sandbox.RunResult, error) {
 			return sandbox.RunResult{ExitCode: 137, OOMKilled: true}, nil
 		}, map[string]any{"markdown": "x"}, "render_failed"},
@@ -563,7 +547,7 @@ func TestRefusalsCarryAnErrorCode(t *testing.T) {
 // failure is the one place the tools turn an error into a result, so sandbox_export_file, sandbox_import_file and the
 // rest give their busy and capacity refusals the same code.
 func TestFailureMapsErrorsToCodes(t *testing.T) {
-	for err, code := range map[error]string{sandbox.ErrBusy: "busy", sandbox.ErrCapacity: "capacity", sandbox.ErrOwnerQuota: "capacity",
+	for err, code := range map[error]string{sandbox.ErrBusy: "busy", sandbox.ErrCapacity: "capacity", sandbox.ErrOwnerQuota: "owner_quota",
 		sandbox.ErrExportBusy: "capacity", sandbox.ErrRateLimited: "rate_limited", sandbox.ErrNotFound: "", sandbox.ErrInvalid: ""} {
 		res := failure(err)
 		m, _ := res.Structured.(map[string]any)
@@ -571,5 +555,25 @@ func TestFailureMapsErrorsToCodes(t *testing.T) {
 		if got != code || res.Text != err.Error() || !res.IsError {
 			t.Errorf("%v: code %q text %q", err, got, res.Text)
 		}
+	}
+}
+
+// D40: the member's own quota ("delete one first") needs the member's action, so it is not the transient capacity; and a
+// render timeout is the same for the same input, so it is not a transient wait either.
+func TestOwnerQuotaAndRenderTimeoutHaveTheirOwnCodes(t *testing.T) {
+	r := newRig(t, true, func(c *sandbox.Config) { c.MaxPerOwner = 1 })
+	if res := callAs(t, r.ts, "bob", "sandbox_create", nil); res["isError"] != nil {
+		t.Fatalf("%v", res)
+	}
+	res := callAs(t, r.ts, "bob", "sandbox_create", nil)
+	if res["isError"] != true || codeOf(res) != "owner_quota" || textOf(res) != sandbox.ErrOwnerQuota.Error() {
+		t.Errorf("the member's quota: %v", res)
+	}
+	r2 := newRig(t, true, nil)
+	r2.be.run = func(sandbox.RunSpec, *expBE) (sandbox.RunResult, error) {
+		return sandbox.RunResult{ExitCode: 137, TimedOut: true}, nil
+	}
+	if res := r2.export(t, "bob", map[string]any{"markdown": "x", "name": "n"}); codeOf(res) != "render_timeout" {
+		t.Errorf("a render timeout: %v", res)
 	}
 }

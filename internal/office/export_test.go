@@ -81,12 +81,6 @@ func export(t *testing.T, markdown string, extra map[string][]byte, limit int) e
 	return exportMode(t, "--export", "out.pdf", markdown, extra, limit)
 }
 
-// exportMD runs `md2pdf --export-md /w/in.md /w/out.md`: the same sanitising, emitted as Markdown.
-func exportMD(t *testing.T, markdown string, limit int) exported {
-	t.Helper()
-	return exportMode(t, "--export-md", "out.md", markdown, nil, limit)
-}
-
 func exportMode(t *testing.T, flag, outName, markdown string, extra map[string][]byte, limit int) exported {
 	t.Helper()
 	img := officeImage(t)
@@ -345,36 +339,23 @@ func TestExportTakesTheTitleFromFrontMatterAndRefusesFlags(t *testing.T) {
 	}
 }
 
-// D31 item 3: format md is the same sanitising, emitted as Markdown: pictures are placeholders, links that do not click
-// are plain text, raw HTML is gone; code and ordinary Markdown stay.
-func TestExportMarkdownIsSanitisedLikeThePDF(t *testing.T) {
-	md := strings.Join([]string{
-		"---", "title: 说明", "---", "",
-		"# 标题 ![](/etc/passwd) ![甲](file:///etc/hostname) ![乙][r]", "",
-		`<img src="http://evil.example/x.png"> 前 <b>粗</b> 后`, "",
-		"<script>", "alert(1)", "</script>", "",
-		"[点我](javascript:alert(2)) [文件](file:///etc/passwd) [数据](data:text/html,x) [相对](notes.md) [好](https://example.com/a) [邮](mailto:a@example.com) <https://auto.example/p>", "",
-		"[r]: /etc/passwd", "",
-		"- **粗** `<b>code</b>` 项", "",
-		"```", "<script>kept</script> ![x](y)", "```", "",
-	}, "\n")
-	r := exportMD(t, md, 30)
-	if r.Exit != 0 || !r.HasPDF {
-		t.Fatalf("exit %d: %s", r.Exit, r.Stderr)
-	}
-	for _, bad := range []string{"/etc/passwd", "<img", "evil.example", "<b>粗", "alert(", "javascript", "file:", "data:", "notes.md", "[r]:"} {
-		if strings.Contains(r.MD, bad) {
-			t.Errorf("the Markdown holds %q:\n%s", bad, r.MD)
+// D39: there is no --export-md: line-wise cleaning of Markdown can be got round by a reader that parses blocks (an indented
+// fence, an escaped backtick, HTML across lines, a definition in a quote). A future .md export must come from a parse tree.
+func TestExportHasNoMarkdownMode(t *testing.T) {
+	python(t)
+	dir := t.TempDir()
+	in := filepath.Join(dir, "in.md")
+	os.WriteFile(in, []byte("# x\n"), 0o644)
+	for _, args := range [][]string{{"--export-md", in, filepath.Join(dir, "o.md")}, {"--export-md", "--export", in, filepath.Join(dir, "o.md")}} {
+		if code, out := exits(t, append([]string{tool(t, "md2pdf")}, args...)...); code != 2 {
+			t.Errorf("%v: exit %d: %s", args, code, out)
 		}
 	}
-	for _, want := range []string{`\[图片\]`, `\[图片：甲\]`, `\[图片：乙\]`, "前 粗 后", "点我", "文件", "数据", "相对", "[好](https://example.com/a)", "[邮](mailto:a@example.com)", "<https://auto.example/p>",
-		"**粗** `<b>code</b>` 项", "<script>kept</script> ![x](y)", "title: 说明"} {
-		if !strings.Contains(r.MD, want) {
-			t.Errorf("the Markdown lacks %q:\n%s", want, r.MD)
-		}
+	if _, err := os.Stat(filepath.Join(dir, "o.md")); err == nil {
+		t.Error("a Markdown file was written")
 	}
-	if strings.Contains(r.MD, "](javascript") || strings.Contains(r.MD, "](file") {
-		t.Error("an unsafe link survived")
+	if code, out := exits(t, tool(t, "md2pdf"), "--help"); strings.Contains(out, "export-md") || code != 0 {
+		t.Errorf("--help names it: %s", out)
 	}
 }
 
@@ -423,7 +404,7 @@ func TestExportAdversarialInputsAreLinear(t *testing.T) {
 	in := filepath.Join(dir, "in.md")
 	for name, text := range cases {
 		os.WriteFile(in, []byte(text), 0o644)
-		for _, args := range [][]string{{"--dump", "--export", in}, {"--export-md", in, filepath.Join(dir, "o.md")}} {
+		for _, args := range [][]string{{"--dump", "--export", in}} {
 			start := time.Now()
 			code, out := within(t, 2*time.Second, append([]string{tool(t, "md2pdf")}, args...)...)
 			if took := time.Since(start); took > 2*time.Second || code != 0 {
@@ -496,42 +477,6 @@ func TestExportAdversarialInputsRenderInTime(t *testing.T) {
 		r := export(t, text, nil, 20)
 		if r.Exit == 137 || r.Took > 15*time.Second {
 			t.Errorf("%s: exit %d after %s: %s", name, r.Exit, r.Took, r.Stderr)
-		}
-	}
-}
-
-// D31 item 3: what the pattern leaves over cannot become a live link in the Markdown that is delivered: a placeholder is
-// escaped, every ]( left is escaped, an autolink of another scheme is text, a definition that is only words (or waits for its
-// address on the next line) is no definition, and a line too long to read is made harmless as a whole.
-func TestExportMarkdownLeftoversAreHarmless(t *testing.T) {
-	md := strings.Join([]string{
-		"![a][r](javascript:alert(8))", "",
-		"[[x](https://ok.example)](javascript:alert(9))", "",
-		"<javascript:alert(7)> <file:///etc/passwd> <https://fine.example>", "",
-		"[ref]:", "javascript:alert(6)", "",
-		"[注]: 见附录", "",
-		"[t](<javascript:alert(5)> \"title\")", "",
-		strings.Repeat("长行 ", 500) + "[b](file:///x) <img src=x onerror=alert(3)> ![c](/etc/passwd)", "",
-	}, "\n")
-	r := exportMD(t, md, 30)
-	if r.Exit != 0 {
-		t.Fatalf("exit %d: %s", r.Exit, r.Stderr)
-	}
-	live := regexp.MustCompile(`(^|[^\\])\[[^\]\n]*[^\\]\]\((javascript|file:|/etc|<)`) // an unescaped [ ... ]( to somewhere unsafe
-	if live.MatchString(r.MD) {
-		t.Errorf("a live link to somewhere unsafe:\n%.1500s", r.MD)
-	}
-	if regexp.MustCompile(`[^\\]\]\(javascript`).MatchString(r.MD) { // not even a piece of one is left to join an earlier [
-		t.Errorf("a ](javascript is left:\n%.1500s", r.MD)
-	}
-	for _, bad := range []string{"<javascript", "<file:", "<img", "[ref]:", "[注]:"} {
-		if strings.Contains(r.MD, bad) {
-			t.Errorf("the Markdown holds %q:\n%.1500s", bad, r.MD)
-		}
-	}
-	for _, want := range []string{`\[图片：a\]`, "<https://fine.example>", "[x](https://ok.example)", `[ref]\:`, `[注]\: 见附录`} {
-		if !strings.Contains(r.MD, want) {
-			t.Errorf("the Markdown lacks %q:\n%.1500s", want, r.MD)
 		}
 	}
 }

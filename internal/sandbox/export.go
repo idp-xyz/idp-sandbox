@@ -13,19 +13,8 @@ import (
 // file's content goes in as in.md and nothing but the file's path is named. A title comes from the Markdown's front matter.
 var exportArgv = [...]string{"md2pdf", "--export", "/work/in.md", "/work/out.pdf"}
 
-// exportArgvMD is the command of format md: the same sanitiser, written out as Markdown.
-var exportArgvMD = [...]string{"md2pdf", "--export-md", "/work/in.md", "/work/out.md"}
-
-// ExportArgv is the command an export to PDF runs.
+// ExportArgv is the command an export runs.
 func ExportArgv() []string { return append([]string(nil), exportArgv[:]...) }
-
-// ExportArgvFor is the command of a format: "pdf" or "md". Nothing else is a format.
-func ExportArgvFor(format string) []string {
-	if format == "md" {
-		return append([]string(nil), exportArgvMD[:]...)
-	}
-	return ExportArgv()
-}
 
 // ExportInputMax is the largest Markdown an export takes (md2pdf --export refuses more as well).
 const ExportInputMax = 256 << 10
@@ -61,21 +50,18 @@ func (m *Manager) pruneExportTimes() {
 	}
 }
 
-// ExportResult is what an export run left: its result and, when it exited 0 and wrote one, the file (the PDF or the Markdown).
+// ExportResult is what an export run left: its result and, when it exited 0 and wrote one, the PDF.
 type ExportResult struct {
 	Run  RunResult
 	Data []byte
 }
 
-// RunExport makes a PDF ("pdf") or sanitised Markdown ("md") of markdown: a slot of the export pool (Config.MaxExports,
+// RunExport makes a PDF of markdown: a slot of the export pool (Config.MaxExports,
 // never MaxWorkspaces or the member's MaxPerOwner; ErrExportBusy when it is full), then the member's rate is charged
-// (ErrRateLimited; the slot is given back), a fresh workspace of its own with the text as in.md, the one fixed command of
-// the format in the office image without network and within the run time limit, the file read back, and the workspace
+// (ErrRateLimited; the slot is given back), a fresh workspace of its own with the text as in.md, the one fixed command in
+// the office image without network and within the run time limit, the file read back, and the workspace
 // deleted whatever happened.
-func (m *Manager) RunExport(ctx context.Context, owner, format string, markdown []byte) (ExportResult, error) {
-	if format != "pdf" && format != "md" {
-		return ExportResult{}, fmt.Errorf("%w: format must be pdf or md", ErrInvalid)
-	}
+func (m *Manager) RunExport(ctx context.Context, owner string, markdown []byte) (ExportResult, error) {
 	if err := m.checkOwner(owner); err != nil {
 		return ExportResult{}, err
 	}
@@ -125,7 +111,7 @@ func (m *Manager) RunExport(ctx context.Context, owner, format string, markdown 
 	if timeout <= 0 || timeout > 20*time.Second {
 		timeout = 20 * time.Second
 	}
-	res, err := m.be.Run(ctx, RunSpec{Workspace: name, Image: lang.Image, Cmd: ExportArgvFor(format), Limits: m.cfg.Limits,
+	res, err := m.be.Run(ctx, RunSpec{Workspace: name, Image: lang.Image, Cmd: ExportArgv(), Limits: m.cfg.Limits,
 		Timeout: timeout, Egress: false})
 	if err != nil {
 		return ExportResult{}, err
@@ -134,7 +120,7 @@ func (m *Manager) RunExport(ctx context.Context, owner, format string, markdown 
 	if res.ExitCode != 0 || res.TimedOut || res.OOMKilled {
 		return out, nil
 	}
-	outFile := "out." + format
+	outFile := "out.pdf"
 	var data []byte
 	if br, ok := m.be.(BinaryReader); ok {
 		data, err = br.ReadBytes(ctx, name, outFile, m.cfg.MaxTransferBytes)

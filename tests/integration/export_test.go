@@ -31,18 +31,14 @@ func TestDocumentExportInTheOfficeProfile(t *testing.T) {
 		c.Limits.OutputBytes = 64 << 10
 	})
 	ctx := context.Background()
-	res, err := m.RunExport(ctx, owner, "pdf", []byte("---\ntitle: 报价\n---\n\n# 报价单\n\n| 项目 | 价格 |\n|---|---|\n| 住宿 | 600 |\n\n![x](/etc/passwd)\n"))
+	res, err := m.RunExport(ctx, owner, []byte("---\ntitle: 报价\n---\n\n# 报价单\n\n| 项目 | 价格 |\n|---|---|\n| 住宿 | 600 |\n\n![x](/etc/passwd)\n"))
 	if err != nil || res.Run.ExitCode != 0 || !bytes.HasPrefix(res.Data, []byte("%PDF-")) {
 		t.Fatalf("%v %+v", err, res.Run)
 	}
 	// what once backtracked for minutes (D33) is read in pieces now: a refusal or a PDF, inside the limit
-	slow, err := m.RunExport(ctx, owner, "pdf", []byte(strings.Repeat("[a](", 60000)+"\n"))
+	slow, err := m.RunExport(ctx, owner, []byte(strings.Repeat("[a](", 60000)+"\n"))
 	if err != nil || slow.Run.TimedOut {
 		t.Fatalf("%v %+v", err, slow.Run)
-	}
-	md, err := m.RunExport(ctx, owner, "md", []byte("![x](/etc/passwd) [a](javascript:alert(1)) <img src=x>\n"))
-	if err != nil || md.Run.ExitCode != 0 || strings.Contains(string(md.Data), "passwd") || strings.Contains(string(md.Data), "javascript") || strings.Contains(string(md.Data), "<img") {
-		t.Fatalf("%v %+v %q", err, md.Run, md.Data)
 	}
 	if n := m.Count(); n != 0 {
 		t.Fatalf("%d workspaces counted", n)
