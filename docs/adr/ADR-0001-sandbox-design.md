@@ -291,7 +291,7 @@ HOST 现在算出最终交付的名字并总是显式传 `name`。沙箱只在�
 
 ## 名字属性带标记（D43；决策人委托维护方决定；idp-host D265 配套）
 
-HOST 只把最终名字写进 schema 里带标记的属性，不再靠属性名猜：`sandbox_export_file` 的 `name` 声明 `format: "idp-file-name"`，`document_export` 的 `name` 声明 `format: "idp-pdf-name"`（原来是 `idp-member-text`；`markdown` 仍是，所以 HOST 对这个工具的成员文字检查不变）。目录因此变了，网关会报漂移（D51）：**先升 HOST（新旧 schema 都接受，没有标记的这两个工具按工具名处理并记日志），再升沙箱，然后在网关上重新批准目录。** `testdata/catalog_office_files.json` 是有意改的。
+HOST 只把最终名字写进 schema 里带标记的属性，不再靠属性名猜：`sandbox_export_file` 的 `name` 声明 `format: "idp-file-name"`，`document_export` 的 `name` 声明 `format: "idp-pdf-name"`（原来是 `idp-member-text`；`markdown` 仍是，所以 HOST 对这个工具的成员文字检查不变）。目录因此变了，网关会报漂移（D51）：**HOST（idp-host ac5d9fd 起）与沙箱（e67781d）在同一个窗口里一起上线，然后对沙箱的各个 target 重新发现目录并批准；批准之前网关的 `driftAction` 挡住沙箱的工具，文件交付被拒绝。HOST 没有按工具名的回退：网关给的名字是 `target__tool`，裸名永远匹配不上（idp-host D267）。** `testdata/catalog_office_files.json` 是有意改的。
 
 | 防御 | 移除 | 变红的测试 |
 |---|---|---|
