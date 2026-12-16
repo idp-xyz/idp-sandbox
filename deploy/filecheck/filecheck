@@ -850,6 +850,23 @@ AUTO_RELS = {
 
 # What a part is is told by its content type ([Content_Types].xml), never by its path or its extension (附三.1).
 CT_RELS = "application/vnd.openxmlformats-package.relationships+xml"
+# 附四.1: names and content types correspond one to one. The same table is in internal/files/parttypes.go (TestPartTypesTablesAreTheSameInGoAndPython):
+# an extension in PART_TYPES has exactly these types (lower case); a type in TYPE_ONLY_EXT is carried by that extension only; a .rels part sits under _rels/.
+PART_TYPES = {
+    ".rels": ["application/vnd.openxmlformats-package.relationships+xml"],
+    ".vml": ["application/vnd.openxmlformats-officedocument.vmldrawing"],
+    ".odttf": ["application/vnd.openxmlformats-officedocument.obfuscatedfont"],
+    ".fntdata": ["application/x-fontdata"],
+    ".png": ["image/png"],
+    ".jpg": ["image/jpeg"],
+    ".jpeg": ["image/jpeg"],
+}
+TYPE_ONLY_EXT = {
+    "application/vnd.openxmlformats-package.relationships+xml": ".rels",
+    "application/vnd.openxmlformats-officedocument.vmldrawing": ".vml",
+    "application/vnd.openxmlformats-officedocument.obfuscatedfont": ".odttf",
+    "application/x-fontdata": ".fntdata",
+}
 CT_CORE = "application/vnd.openxmlformats-package.core-properties+xml"
 CT_APP = "application/vnd.openxmlformats-officedocument.extended-properties+xml"
 CT_CUSTOM = "application/vnd.openxmlformats-officedocument.custom-properties+xml"
@@ -1058,7 +1075,21 @@ class Pkg:
         return self.ctype(name).lower().startswith(WORKBOOK_CT)
 
     # -- the walk
+    def check_part_types(self):
+        """a part whose name and content type do not correspond is refused, whatever it holds (附四.1)"""
+        for name in self.names:
+            low = name.lower()
+            ext = posixpath.splitext(low)[1]
+            ct = self.ctype(name).split(";")[0].strip().lower()
+            if ext in PART_TYPES and ct not in PART_TYPES[ext]:
+                refuse("active_content", "ooxml.content_type")
+            if ct in TYPE_ONLY_EXT and ext != TYPE_ONLY_EXT[ct]:
+                refuse("active_content", "ooxml.content_type")
+            if ext == ".rels" and rels_owner(low) is None:
+                refuse("active_content", "ooxml.content_type")
+
     def run(self):
+        self.check_part_types()
         self.load_rels()
         self.check_names()
         main = self.main_part()
@@ -1099,7 +1130,8 @@ class Pkg:
         low = name.lower()
         ct = self.ctype(name)
         ctl = ct.lower()
-        if low.endswith(".rels") or ctl == CT_RELS or low == "[content_types].xml" or name not in self.xml:
+        # only a relationships part that is one (its name, its type and its place agree) has been read already, by load_rels; nothing else is skipped
+        if (low.endswith(".rels") and ctl == CT_RELS and rels_owner(low) is not None) or low == "[content_types].xml" or name not in self.xml:
             return
         embedded_pkg = low.endswith(".xlsx") and "embeddings/" in low
         data = self.xml[name] if embedded_pkg else self.xml.pop(name)
@@ -1529,45 +1561,6 @@ class _MD(HTMLParser):
     handle_startendtag = handle_starttag
 
 
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[`~]*[ \t]*$|\Z)", re.M | re.S)
-
-
-def _strip_code(raw):
-    """the Markdown without its code (a fenced block, a code span): what is in code is text, and is not HTML or a link"""
-    raw = _FENCE.sub("\n", raw)
-    out, i, n = [], 0, len(raw)
-    while i < n:
-        if raw[i] != "`":
-            j = raw.find("`", i)
-            j = n if j < 0 else j
-            out.append(raw[i:j])
-            i = j
-            continue
-        j = i
-        while j < n and raw[j] == "`":
-            j += 1
-        run = j - i
-        k, close = j, -1
-        while k < n:
-            if raw[k] == "`":
-                m = k
-                while m < n and raw[m] == "`":
-                    m += 1
-                if m - k == run:
-                    close = k
-                    break
-                k = m
-            else:
-                k += 1
-        if close >= 0 and "\n\n" not in raw[j:close]:  # a span does not run over the end of a paragraph
-            out.append(" ")
-            i = close + run
-        else:
-            out.append(raw[i:j])
-            i = j
-    return "".join(out)
-
-
 def _match_bracket(s, i):
     """the index of the ] that closes the [ at s[i] (brackets nest, a backslash escapes), or -1"""
     depth, j, n = 0, i, len(s)
@@ -1641,7 +1634,7 @@ def _md_links(s):
 
 
 def md_check(raw):
-    raw = _strip_code(raw)
+    # code is looked at like the rest (附四.2): where code begins and ends is read differently by every Markdown parser, and a difference is a way round the check
     p = _MD()
     p.feed(raw)
     p.close()
@@ -2148,6 +2141,9 @@ def emit(obj):
 
 
 def main(argv):
+    if len(argv) == 2 and argv[1] == "--part-types":  # the table, for the test that says it is the one of the Go side
+        emit({"part_types": PART_TYPES, "type_only_ext": TYPE_ONLY_EXT})
+        return 0
     if len(argv) != 3:
         sys.stderr.write("usage: filecheck <sha256> <path>\n")
         return 2

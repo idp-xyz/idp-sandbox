@@ -148,10 +148,11 @@ func (k *Kube) execute(ctx context.Context, js jobSpec, timeout time.Duration) (
 			return sandbox.RunResult{}, err
 		}
 	}
+	created := time.Now()
 	if err := k.c.json(ctx, http.MethodPost, k.ns("jobs"), nil, k.jobObject(js), nil); err != nil {
 		return sandbox.RunResult{}, err
 	}
-	timedOut, failReason, err := k.wait(ctx, js.jobName, timeout)
+	timedOut, failReason, err := k.wait(ctx, js.jobName, timeout, created)
 	if err != nil {
 		return sandbox.RunResult{}, err
 	}
@@ -196,9 +197,9 @@ func (k *Kube) execute(ctx context.Context, js jobSpec, timeout time.Duration) (
 // wait polls the Job until it finishes. The run's own clock starts when the container is first seen
 // running (scheduling and image pull do not count; activeDeadlineSeconds is the backstop for those): past
 // the timeout it returns timedOut and the caller's cleanup kills the pod.
-func (k *Kube) wait(ctx context.Context, job string, timeout time.Duration) (timedOut bool, failReason string, err error) {
+func (k *Kube) wait(ctx context.Context, job string, timeout time.Duration, created time.Time) (timedOut bool, failReason string, err error) {
 	var runningSince time.Time
-	hard := time.NewTimer(timeout + k.cfg.Grace + 15*time.Second)
+	hard := time.NewTimer(time.Until(created.Add(timeout + k.cfg.Grace + 15*time.Second))) // counted from the Job's creation
 	defer hard.Stop()
 	tick := time.NewTicker(k.cfg.Poll)
 	defer tick.Stop()

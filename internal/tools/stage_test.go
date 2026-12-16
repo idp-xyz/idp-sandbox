@@ -532,13 +532,17 @@ func TestAStagingCallHasADeadlineOfItsOwn(t *testing.T) {
 	if sd["verdict"] != "check_timeout" || sd["forms"] != nil {
 		t.Fatalf("%v", sd)
 	}
+	// the shape the HOST's contract wants (v2 appendix 4, 5): the name and the size filled in, no stage, a hash when it is known
+	if _, ok := sd["stage"]; ok || sd["name"] != "a.txt" || sd["size"] != float64(1) || sd["mediaType"] != "text/plain" {
+		t.Fatalf("a timeout that is not shaped as the contract says: %v", sd)
+	}
 	// the document export too: a render that outlives the deadline
 	r.be.run = func(s sandbox.RunSpec, b *expBE) (sandbox.RunResult, error) {
 		time.Sleep(400 * time.Millisecond)
 		return sandbox.RunResult{}, context.DeadlineExceeded
 	}
 	res = callAs(t, r.ts, "bob", "document_export", map[string]any{"markdown": "x", "name": "n.pdf", "target": "output"})
-	if staged(t, res)["verdict"] != "check_timeout" {
+	if sd := staged(t, res); sd["verdict"] != "check_timeout" || sd["name"] != "n.pdf" || sd["mediaType"] != "application/pdf" || sd["size"] != float64(0) || sd["stage"] != nil {
 		t.Fatalf("%v", res)
 	}
 }
@@ -592,6 +596,13 @@ func TestTheStageResultsGolden(t *testing.T) {
 		out = append(out, map[string]any{"name": k.name, "isError": res["isError"] == true, "text": textOf(res), "structuredContent": map[string]any{"stagedDelivery": sd}})
 		r.m.Discard("acme/bob", "", realStage)
 	}
+	// a check that ran out of the deadline: in a sandbox that gives a call 150 ms
+	slow := stagedRig(t, func(c *sandbox.Config) { c.StageDeadline = 150 * time.Millisecond })
+	slow.m.SetCheckRunner(func(ctx context.Context, _, _ string, _ []byte) ([]byte, error) { <-ctx.Done(); return nil, ctx.Err() })
+	sid := slow.workspace(t, "bob")
+	slow.put(sid, "slow.txt", []byte("季度报告\n"))
+	tres := slow.stageFile(t, "bob", sid, "slow.txt", "slow.txt", nil)
+	out = append(out, map[string]any{"name": "check_timeout", "isError": tres["isError"] == true, "text": textOf(tres), "structuredContent": map[string]any{"stagedDelivery": staged(t, tres)}})
 	got, _ := json.MarshalIndent(map[string]any{"results": out}, "", "  ")
 	got = append(got, '\n')
 	const golden = "../../tests/corpus/stage_results.json"
@@ -618,3 +629,21 @@ func chunk(typ string, body []byte) []byte {
 }
 
 func zlibW(w io.Writer) *zlib.Writer { return zlib.NewWriter(w) }
+
+// 附四.2: a Markdown file with active HTML in it is refused, in code as well; the refusal says what to do instead
+func TestAMarkdownRefusalSaysToDeliverTheCodeAsTextOrAPdf(t *testing.T) {
+	r := stagedRig(t, nil)
+	r.m.SetCheckRunner(func(_ context.Context, _, s string, _ []byte) ([]byte, error) {
+		return []byte(`{"v":1,"sha256":"` + s + `","verdict":"active_content","detail":"md.element"}`), nil
+	})
+	id := r.workspace(t, "bob")
+	r.put(id, "a.md", []byte("```html\n<script src=x></script>\n```\n"))
+	r.put(id, "b.txt", []byte("x"))
+	res := r.stageFile(t, "bob", id, "a.md", "a.md", nil)
+	if sd := staged(t, res); sd["verdict"] != "active_content" || !strings.Contains(textOf(res), ".txt") || !strings.Contains(textOf(res), "document_export") {
+		t.Fatalf("%q %v", textOf(res), sd)
+	}
+	if res := r.stageFile(t, "bob", id, "b.txt", "b.txt", nil); strings.Contains(textOf(res), "document_export") {
+		t.Errorf("the hint is on a file that is not Markdown: %q", textOf(res))
+	}
+}

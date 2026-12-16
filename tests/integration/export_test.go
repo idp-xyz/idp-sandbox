@@ -20,10 +20,10 @@ import (
 func TestDocumentExportInTheOfficeProfile(t *testing.T) {
 	img := os.Getenv("IDP_SANDBOX_OFFICE_IMAGE")
 	if img == "" {
-		t.Skip("IDP_SANDBOX_OFFICE_IMAGE not set (bash deploy/office/build.sh)")
+		skipOrFail(t, "IDP_SANDBOX_OFFICE_IMAGE not set (bash deploy/office/build.sh)")
 	}
 	if out, err := exec.Command("docker", "run", "--rm", "--network", "none", img, "md2pdf", "--help").CombinedOutput(); err != nil || !strings.Contains(string(out), "--export") {
-		t.Skip("the image's md2pdf has no --export: rebuild it")
+		skipOrFail(t, "the image's md2pdf has no --export: rebuild it")
 	}
 	m := setup(t, func(c *sandbox.Config) {
 		c.Languages["office"] = sandbox.OfficeLanguage(img)

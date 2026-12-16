@@ -18,7 +18,6 @@ import (
 	"path"
 	"regexp"
 	"strings"
-	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -631,8 +630,8 @@ var xmlFlags = map[string]string{"mailmerge": "ooxml.datasource", "attachedtempl
 	"datamashup": "ooxml.datasource", "webextension": "ooxml.addin", "webextensionref": "ooxml.addin"}
 
 // scanXML reads one XML part strictly, straight from the inflating stream: well formed, no DOCTYPE or ENTITY, no processing instruction but the
-// declaration and two Office writes (mso-application, mso-contentType), UTF-8 or UTF-16, not deeper than xmlDepth. A UTF-16 part is read into memory
-// to be turned into UTF-8 (they are rare, and the part limit holds).
+// declaration and two Office writes (mso-application, mso-contentType), UTF-8 or UTF-16, not deeper than xmlDepth. A UTF-16 part is turned into UTF-8 as
+// it is read (utf16Reader), so that nothing of it is held and the ratio of the part is checked as the bytes come.
 func scanXML(in io.Reader) (hits []string, r *Refusal) {
 	br := bufio.NewReaderSize(in, 32<<10)
 	head, _ := br.Peek(3)
@@ -641,20 +640,7 @@ func scanXML(in io.Reader) (hits []string, r *Refusal) {
 	}
 	var rd io.Reader = br
 	if len(head) >= 2 && ((head[0] == 0xff && head[1] == 0xfe) || (head[0] == 0xfe && head[1] == 0xff)) {
-		b, err := io.ReadAll(br)
-		if err != nil {
-			return nil, ref(VerdictUnreadable, "zip.inflate")
-		}
-		le := b[0] == 0xff
-		u := make([]uint16, 0, len(b)/2)
-		for i := 2; i+1 < len(b); i += 2 {
-			if le {
-				u = append(u, binary.LittleEndian.Uint16(b[i:]))
-			} else {
-				u = append(u, binary.BigEndian.Uint16(b[i:]))
-			}
-		}
-		rd = strings.NewReader(string(utf16.Decode(u)))
+		rd = &utf16Reader{r: br, be: head[0] == 0xfe}
 	}
 	d := xml.NewDecoder(rd)
 	d.Strict = true
@@ -797,11 +783,76 @@ var denyRel = map[string]string{
 	"dialogsheet": "ooxml.macro", "customui": "ooxml.macro", "oleobjectbinary": "ooxml.embedding",
 }
 
+// utf16Reader turns UTF-16 (after its byte order mark) into UTF-8 as a stream. A half of a surrogate pair at the end of one read waits for the next; one that
+// has no other half, or a second half alone, is an error, as it is not text.
+type utf16Reader struct {
+	r   io.Reader
+	be  bool
+	odd []byte // a byte or three left over from the last read
+	out []byte
+	bom bool
+	err error
+	hi  rune
+}
+
+func (u *utf16Reader) Read(p []byte) (int, error) {
+	for len(u.out) == 0 {
+		if u.err != nil {
+			return 0, u.err
+		}
+		buf := make([]byte, 16<<10)
+		n, err := u.r.Read(buf)
+		u.err = err
+		in := append(u.odd, buf[:n]...)
+		u.odd = nil
+		if !u.bom && len(in) >= 2 { // the byte order mark
+			in, u.bom = in[2:], true
+		}
+		if len(in)%2 == 1 {
+			u.odd = append([]byte(nil), in[len(in)-1])
+			in = in[:len(in)-1]
+		}
+		var out []byte
+		for i := 0; i+1 < len(in); i += 2 {
+			var c rune
+			if u.be {
+				c = rune(binary.BigEndian.Uint16(in[i:]))
+			} else {
+				c = rune(binary.LittleEndian.Uint16(in[i:]))
+			}
+			switch {
+			case u.hi != 0 && c >= 0xdc00 && c < 0xe000:
+				out = utf8.AppendRune(out, 0x10000+(u.hi-0xd800)<<10+(c-0xdc00))
+				u.hi = 0
+			case u.hi != 0:
+				return 0, errUTF16
+			case c >= 0xd800 && c < 0xdc00:
+				u.hi = c
+			case c >= 0xdc00 && c < 0xe000:
+				return 0, errUTF16
+			default:
+				out = utf8.AppendRune(out, c)
+			}
+		}
+		u.out = out
+		if u.err == io.EOF && (u.hi != 0 || len(u.odd) != 0) {
+			return 0, errUTF16
+		}
+	}
+	n := copy(p, u.out)
+	u.out = u.out[n:]
+	return n, nil
+}
+
+var errUTF16 = errors.New("not UTF-16 text")
+
 // partReader counts, limits and checksums what a part inflates to, and keeps its first bytes (and all of them when asked).
 type partReader struct {
 	r        io.Reader
 	h        hash.Hash32
 	got, lim int64
+	csize    int64 // the part's size in the zip: its ratio is checked as it is read
+	ratio    bool
 	head     []byte
 	buf      *bytes.Buffer
 	over     bool
@@ -813,6 +864,10 @@ func (p *partReader) Read(b []byte) (int, error) {
 		p.got += int64(n)
 		if p.got > p.lim {
 			p.over = true
+			return 0, errPartLimit
+		}
+		if p.csize > 0 && p.got > 1<<20 && p.got/p.csize > maxRatio {
+			p.over, p.ratio = true, true
 			return 0, errPartLimit
 		}
 		p.h.Write(b[:n])
@@ -862,7 +917,7 @@ func checkOOXML(ext string, data []byte, depth int) *Refusal {
 		isXML, isDir := isXMLName(z.name), strings.HasSuffix(z.name, "/")
 		isVML := strings.HasSuffix(l, ".vml")
 		keep := strings.HasSuffix(l, ".rels") || l == "[content_types].xml" || isEmbeddedWorkbook(l) || isVML
-		pr := &partReader{r: rd, h: crc32.NewIEEE(), lim: lim}
+		pr := &partReader{r: rd, h: crc32.NewIEEE(), lim: lim, csize: int64(z.csize)}
 		if keep {
 			pr.buf = &bytes.Buffer{}
 		}
@@ -877,6 +932,9 @@ func checkOOXML(ext string, data []byte, depth int) *Refusal {
 		}
 		_, err := io.Copy(io.Discard, pr) // the rest of the part, for its size and checksum
 		if pr.over {
+			if pr.ratio {
+				return ref(VerdictTooLarge, "zip.ratio")
+			}
 			if pr.got > limits.part {
 				return ref(VerdictTooLarge, "zip.part_size")
 			}
@@ -1086,6 +1144,23 @@ func xmlType(ct string) bool {
 // what its name says is refused, an XML part has an XML type, and a part that is not XML is one of a short list whose bytes are what its type says.
 func checkMediaPart(p *part, l, ct string) (r *Refusal, embedded bool) {
 	lct := strings.ToLower(ct)
+	ext0 := path.Ext(l)
+	// the one table of names and types (parttypes.go): a part is what its name and its type together say, and both say the same
+	if types, ok := PartExtTypes[ext0]; ok {
+		found := false
+		for _, t := range types {
+			found = found || t == lct
+		}
+		if !found {
+			return ref(VerdictActive, "ooxml.content_type"), false
+		}
+	}
+	if only, ok := TypeOnlyExt[lct]; ok && ext0 != only {
+		return ref(VerdictActive, "ooxml.content_type"), false
+	}
+	if ext0 == ".rels" && !strings.HasPrefix(l, "_rels/") && !strings.Contains(l, "/_rels/") {
+		return ref(VerdictActive, "ooxml.content_type"), false
+	}
 	if isXMLName(l) {
 		if !xmlType(ct) {
 			return ref(VerdictActive, "ooxml.content_type"), false
@@ -1110,7 +1185,7 @@ func checkMediaPart(p *part, l, ct string) (r *Refusal, embedded bool) {
 		if lct != "image/jpeg" {
 			return ref(VerdictActive, "ooxml.content_type"), false
 		}
-	case ext == ".odttf" || ext == ".fntdata":
+	case ext == ".odttf" || ext == ".fntdata": // their type is held to by the table above
 	case ext == ".ttf" || ext == ".otf" || ext == ".ttc": // an embedded font, by its bytes
 		h := p.head
 		if !(bytes.HasPrefix(h, []byte{0, 1, 0, 0}) || bytes.HasPrefix(h, []byte("OTTO")) || bytes.HasPrefix(h, []byte("true")) || bytes.HasPrefix(h, []byte("ttcf"))) {

@@ -3,12 +3,12 @@
 # wheels of requirements.txt from PyPI, and refuses any file whose SHA-256 is not the pinned one (--require-hashes).
 #
 #   bash deploy/corpusgen/build.sh [TAG]    default idp-sandbox-corpusgen:dev
-#   BASE=image   the base (default python:3.12-slim)
+#   BASE=image   the base (default the platform mirror's python:3.12-slim, pinned there by digest)
 # Behind a proxy in the environment (https_proxy) the build runs on the host's network, where such a proxy is.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 TAG="${1:-idp-sandbox-corpusgen:dev}"
-BASE="${BASE:-python:3.12-slim}"
+BASE="${BASE:-ghcr.io/idp-xyz/mirror:public.ecr.aws__docker__library__python__3.12-slim}"
 OUT=build/corpusgen
 rm -rf "$OUT" && mkdir -p "$OUT"
 install -m 0644 deploy/corpusgen/Dockerfile deploy/corpusgen/requirements.txt deploy/corpusgen/gen_real.py "$OUT/"

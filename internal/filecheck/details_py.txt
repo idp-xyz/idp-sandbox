@@ -83,3 +83,4 @@ zip.layout
 zip.part_size
 zip.ratio
 zip.total_size
+ooxml.content_type

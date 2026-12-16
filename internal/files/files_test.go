@@ -283,6 +283,13 @@ func TestADeliveryThatMayHaveBeenTakenIsNotAFailure(t *testing.T) {
 			if err == nil || errors.Is(err, ErrNoAnswer) != tc.unknown {
 				t.Fatalf("%v", err)
 			}
+			// the words of the error are what they were before the switch existed (a sandbox with it off is byte for byte as it was)
+			if tc.code >= 500 && !strings.Contains(err.Error(), "the Workspace refused the file") {
+				t.Errorf("%q", err.Error())
+			}
+			if tc.body == "<html>" && err.Error() != "the Workspace's answer has no file reference" {
+				t.Errorf("%q", err.Error())
+			}
 		})
 	}
 	// and a connection that fails

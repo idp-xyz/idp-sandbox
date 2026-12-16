@@ -5,7 +5,7 @@
 #
 #   bash deploy/filecheck/build.sh [TAG]    default idp-sandbox-filecheck:dev
 #   the pypdf wheel comes from deploy/filecheck/fetch-wheel.sh (build/filecheck/wheels, SHA-256 checked)
-#   BASE=image             the base (default python:3.12-slim; the wheel is pure Python)
+#   BASE=image             the base (default the platform mirror's python:3.12-slim, pinned there by digest; the wheel is pure Python)
 #
 # Then point idp-sandbox at it: IDP_SANDBOX_FILECHECK_IMAGE=<TAG>. The image has no ENTRYPOINT: the service passes the whole fixed
 # command, python -I -B /usr/local/bin/filecheck <expected sha256> /in/f.<ext>.
@@ -14,7 +14,7 @@ cd "$(dirname "$0")/../.."
 SHA256=33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c   # the pin lives in fetch-wheel.sh too (pypdf 6.21.4, the office image's as well)
 FILE=pypdf-6.21.4-py3-none-any.whl
 TAG="${1:-idp-sandbox-filecheck:dev}"
-BASE="${BASE:-python:3.12-slim}"
+BASE="${BASE:-ghcr.io/idp-xyz/mirror:public.ecr.aws__docker__library__python__3.12-slim}"
 src="$(bash deploy/filecheck/fetch-wheel.sh)"   # checked against SHA256 there; the build context below holds only what was checked
 echo "$SHA256  $src" | sha256sum -c --quiet -
 OUT=build/filecheck/ctx

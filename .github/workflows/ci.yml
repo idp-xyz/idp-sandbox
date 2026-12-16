@@ -20,6 +20,8 @@ jobs:
           if git grep -nE '(public\.ecr\.aws|quay\.io|docker\.io)/|ghcr\.io/(aquasecurity|cloudnative-pg|huggingface)/' -- . ':!*.md' ':!*.sum' | grep -v 'mirror:upstream'; then
             echo "an image is named by its source: use ghcr.io/idp-xyz/mirror:<tag> (python3 tools/mirror_images.py plan, in the platform repository)" >&2; exit 1
           fi
+      - name: Base images are the mirror's, by FROM, ARG default and BASE default (digests are pinned in the platform's releases/mirror-images.yaml)
+        run: bash deploy/check-images.sh
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26'
@@ -29,6 +31,8 @@ jobs:
         run: make images
       # The Python half of the delivery check and the isolation tests are part of the tests: CI=true (set by Actions) turns every skip of them
       # into a failure, so that an image or a wheel that is missing fails the build instead of passing it (delivered-files-design-v2.md appendix 3, 5).
+      - name: The office image (officecli and the PDF tools, each pinned by SHA-256): the tests that need it run, they are not skipped
+        run: make office-image
       - name: The extractor's image (pypdf by its SHA-256) and the test-only image that makes the corpus with the real tools (by hashes)
         run: make filecheck-image corpusgen-image
       - name: Format, vet, unit tests (the extractor, the attack tests and the corpus run, none skipped)

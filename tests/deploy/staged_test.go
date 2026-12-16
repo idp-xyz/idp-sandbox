@@ -1,6 +1,9 @@
 package deploy
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -60,5 +63,37 @@ func TestTheDeploymentHoldsTheHoldArea(t *testing.T) {
 	}
 	if need := 8*25 + 2*2*25 + 2*48; n < need {
 		t.Errorf("a limit of %d Mi cannot hold the hold area and two checks (%d Mi)", n, need)
+	}
+}
+
+// 附四.4: every base image is the mirror's (whose digest the platform pins), in the FROM lines, the ARG defaults and the BASE defaults of the build scripts
+func TestEveryBaseImageIsTheMirrorsAndTheCheckSeesAFloatingOne(t *testing.T) {
+	run := func(dir string) (string, error) {
+		out, err := exec.Command("bash", "../../deploy/check-images.sh", dir).CombinedOutput()
+		return string(out), err
+	}
+	if out, err := run("../.."); err != nil {
+		t.Fatalf("the repository names a base that is not the mirror's:\n%s", out)
+	}
+	for name, files := range map[string]map[string]string{
+		"a floating FROM":        {"Dockerfile": "FROM python:3.12-slim\n"},
+		"a source FROM":          {"d/Dockerfile.x": "FROM public.ecr.aws/docker/library/python:3.12-slim\n"},
+		"a floating ARG default": {"Dockerfile": "ARG BASE=python:3.12-slim\nFROM ${BASE}\n"},
+		"a floating BASE":        {"build.sh": "BASE=\"${BASE:-python:3.12-slim}\"\n"},
+	} {
+		dir := t.TempDir()
+		for f, c := range files {
+			p := filepath.Join(dir, f)
+			_ = os.MkdirAll(filepath.Dir(p), 0o755)
+			_ = os.WriteFile(p, []byte(c), 0o644)
+		}
+		if out, err := run(dir); err == nil {
+			t.Errorf("%s was not seen: %s", name, out)
+		}
+	}
+	ok := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ok, "Dockerfile"), []byte("ARG BASE=ghcr.io/idp-xyz/mirror:x__y\nFROM ${BASE}\nFROM scratch\n"), 0o644)
+	if out, err := run(ok); err != nil {
+		t.Errorf("the mirror's name was refused: %s", out)
 	}
 }

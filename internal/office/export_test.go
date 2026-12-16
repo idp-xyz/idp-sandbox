@@ -62,14 +62,14 @@ type exported struct {
 func officeImage(t *testing.T) string {
 	t.Helper()
 	if _, err := exec.LookPath("docker"); err != nil {
-		t.Skip("docker")
+		skipOrFail(t, "docker")
 	}
 	img := os.Getenv("IDP_SANDBOX_OFFICE_IMAGE")
 	if img == "" {
 		img = "idp-sandbox-office:dev"
 	}
 	if err := exec.Command("docker", "image", "inspect", img).Run(); err != nil {
-		t.Skip("office image not present: " + img)
+		skipOrFail(t, "office image not present: "+img)
 	}
 	return img
 }

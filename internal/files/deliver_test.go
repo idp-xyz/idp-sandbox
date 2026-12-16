@@ -246,7 +246,7 @@ func TestOoxmlMediaIsSniffed(t *testing.T) {
 	png := pngOf(ihdr(2, 2), idat(), pngChunk("IEND", nil))
 	ok := pkg{kind: "docx", extra: []zent{{name: "word/media/image1.png", data: png}, {name: "word/media/image2.jpeg", data: jpegCore()},
 		{name: "docProps/thumbnail.jpeg", data: jpegCore()}, {name: "word/fonts/font1.odttf", data: []byte("fontbytes")},
-		{name: "word/printerSettings/printerSettings1.bin", data: []byte("ps")}}, ctXML: printerType}
+		{name: "word/printerSettings/printerSettings1.bin", data: []byte("ps")}}, ctXML: printerType + `<Default Extension="odttf" ContentType="application/vnd.openxmlformats-officedocument.obfuscatedFont"/>`}
 	mustOK(t, "a.docx", ok.bytes())
 	emf := append([]byte{1, 0, 0, 0, 0x6c, 0, 0, 0}, make([]byte, 80)...)
 	for name, part := range map[string]zent{

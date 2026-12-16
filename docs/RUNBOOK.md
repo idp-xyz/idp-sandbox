@@ -165,3 +165,6 @@ Kubernetes：`kubectl apply -k deploy/kubernetes`（先把镜像摘要、API 服
 - **每 30 秒**清一次到期的暂存与墓碑，并删掉超过 40 秒（两倍超时）的抽取器残留；启动时 `Sweep` 清掉按标签找得到的一切。
 - **剩余风险**见 ADR-0001 D44 的表：有意隐藏、显示时拼字、版面拼字、字形、图里的字都不防；升级之前交付的文件没检查过。
 - **构建与测试（CI）**：`make filecheck-image`（pypdf 轮子按 SHA-256 取，`deploy/filecheck/fetch-wheel.sh`）、`make corpusgen-image`（只给测试用的镜像，固定哈希的 python-docx、openpyxl、python-pptx、matplotlib、reportlab、pypdf），然后 `make test-ci`：`CI=true` 时 Python 一侧、语料库、隔离测试缺什么都是失败，不是跳过。`build.sh` 在 `umask 077` 下也能跑（冒烟用的临时目录和文件显式 chmod，让 65534 读得到）。
+- **ingest 的保护只看名字**：`IDP_SANDBOX_OWNER=ingest` 时开关开着会拒绝启动；这只防"同一个镜像按 ingest 配置"这一种误配，不判断别的实例是不是 ingest（部署里 ingest 实例的 `IDP_SANDBOX_OWNER` 必须是 `ingest`，平台的清单与 compose 已是这样）；开关的默认是关，ingest 的目录因此不变。
+- **基础镜像**：filecheck、corpusgen、office 三个镜像的基础都是镜像仓库的 python 3.12-slim（`ghcr.io/idp-xyz/mirror:public.ecr.aws__docker__library__python__3.12-slim`，摘要由平台的 `releases/mirror-images.yaml` 固定）；`deploy/check-images.sh`（CI 里跑，`tests/deploy` 也测）查所有 Dockerfile 的 `FROM`、`ARG` 默认值和构建脚本的 `BASE` 默认值。
+- **要展示 HTML 代码的 Markdown 会被拒**（附四.2，已知的误拒）：带 `<script>` 等主动 HTML 的 `.md` 一律拒，代码块里的也一样。请交 `.txt`，或用 `document_export` 出 PDF。

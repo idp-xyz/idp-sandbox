@@ -24,7 +24,7 @@ func tool(t *testing.T, name string) string {
 func python(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3")
+		skipOrFail(t, "python3")
 	}
 }
 

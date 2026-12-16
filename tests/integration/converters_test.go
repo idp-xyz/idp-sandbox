@@ -19,7 +19,7 @@ import (
 func TestConvertersInTheOfficeProfile(t *testing.T) {
 	img := os.Getenv("IDP_SANDBOX_OFFICE_IMAGE")
 	if img == "" {
-		t.Skip("IDP_SANDBOX_OFFICE_IMAGE not set (bash deploy/office/build.sh)")
+		skipOrFail(t, "IDP_SANDBOX_OFFICE_IMAGE not set (bash deploy/office/build.sh)")
 	}
 	m := setup(t, func(c *sandbox.Config) {
 		c.Languages["office"] = sandbox.OfficeLanguage(img)

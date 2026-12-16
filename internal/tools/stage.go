@@ -33,7 +33,7 @@ const maxEncoded = 6 << 20
 
 // StagedDelivery is what a staging tool answers with, in structuredContent.stagedDelivery (contract idp.telos.host 1.18.0, $defs/StagedDelivery).
 type StagedDelivery struct {
-	Stage     string       `json:"stage"`
+	Stage     string       `json:"stage,omitempty"`  // 32 hex; not there when nothing is kept (a check that ran out of time)
 	SHA256    string       `json:"sha256,omitempty"` // always filled in by this service; omitted, not empty, if it ever were not
 	Name      string       `json:"name"`
 	Size      int          `json:"size"`
@@ -55,30 +55,42 @@ func stagedTools(a *api, m *sandbox.Manager, fc *files.Client, tools []mcp.Tool)
 		case "sandbox_export_file":
 			tools[i].Description += " The file is checked first, and delivered only after the checks pass: a file that can run something or reach out when it is opened, or that cannot be read, is not delivered."
 			tools[i].Call = a.wrap("sandbox_export_file", func(ctx context.Context, owner string, args map[string]json.RawMessage) (mcp.Result, string) {
-				return a.withStageDeadline(ctx, m, func(ctx context.Context) (mcp.Result, string) { return a.stageExportFile(ctx, m, owner, args) })
+				return a.withStageDeadline(ctx, m, func(ctx context.Context, pr *stageProgress) (mcp.Result, string) {
+					return a.stageExportFile(ctx, m, owner, args, pr)
+				})
 			})
 		case "document_export":
 			tools[i].Description += " The PDF is checked first, and delivered only after the checks pass."
 			tools[i].Call = a.wrap("document_export", func(ctx context.Context, owner string, args map[string]json.RawMessage) (mcp.Result, string) {
-				return a.withStageDeadline(ctx, m, func(ctx context.Context) (mcp.Result, string) { return a.stageDocumentExport(ctx, m, owner, args) })
+				return a.withStageDeadline(ctx, m, func(ctx context.Context, pr *stageProgress) (mcp.Result, string) {
+					return a.stageDocumentExport(ctx, m, owner, args, pr)
+				})
 			})
 		}
 	}
 	return append(tools, commitTool(a, m, fc), discardTool(a, m))
 }
 
+// stageProgress is what a staging call knows of its file as it goes, for the answer when the deadline comes first.
+type stageProgress struct {
+	name, sha string
+	size      int
+}
+
 // withStageDeadline gives the whole of a staging call (the render, the read, the queue and the check) one deadline, 48 s by default, inside the 60 s the
 // HOST gives a call. A call that ends in failure when the deadline has passed answers check_timeout as a verdict, which the HOST counts as transient.
-func (a *api) withStageDeadline(ctx context.Context, m *sandbox.Manager, f func(context.Context) (mcp.Result, string)) (mcp.Result, string) {
+func (a *api) withStageDeadline(ctx context.Context, m *sandbox.Manager, f func(context.Context, *stageProgress) (mcp.Result, string)) (mcp.Result, string) {
 	d := m.Config().StageDeadline
+	pr := &stageProgress{}
 	if d <= 0 {
-		return f(ctx)
+		return f(ctx, pr)
 	}
 	dctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
-	res, detail := f(dctx)
+	res, detail := f(dctx, pr)
 	if res.IsError && errors.Is(dctx.Err(), context.DeadlineExceeded) {
-		sd := StagedDelivery{Verdict: files.VerdictCheckTimout, Detail: "other"}
+		// what is known of the file by now: its name and size (0 when it was not yet read), no stage, the hash when it was made
+		sd := StagedDelivery{Name: pr.name, Size: pr.size, SHA256: pr.sha, MediaType: files.MediaType(pr.name), Verdict: files.VerdictCheckTimout, Detail: "other"}
 		return mcp.Result{Text: "the file was not accepted: " + sd.Verdict, Structured: map[string]any{"stagedDelivery": sd}}, detail + " verdict=check_timeout"
 	}
 	return res, detail
@@ -96,7 +108,7 @@ func stagedTarget(t string) (code, text string) {
 	return codeInvalid, "target must be output"
 }
 
-func (a *api) stageExportFile(ctx context.Context, m *sandbox.Manager, owner string, args map[string]json.RawMessage) (mcp.Result, string) {
+func (a *api) stageExportFile(ctx context.Context, m *sandbox.Manager, owner string, args map[string]json.RawMessage, pr *stageProgress) (mcp.Result, string) {
 	var in struct {
 		WorkspaceID string `json:"workspaceId"`
 		Path        string `json:"path"`
@@ -117,6 +129,7 @@ func (a *api) stageExportFile(ctx context.Context, m *sandbox.Manager, owner str
 	if !files.NameUnchanged(name) {
 		return mcp.Result{Text: "the file name is not one that can be delivered as it is (it has control or invisible characters, a directory part, / : * ? \" < > |, a space or a dot at an end, or is longer than 200 bytes); give a plain name", IsError: true}, detail + " name=refused"
 	}
+	pr.name = name
 	adm, err := m.AdmitStage(owner, mcp.CallerOf(ctx).Client, true)
 	if err != nil {
 		return failure(err), detail
@@ -126,10 +139,11 @@ func (a *api) stageExportFile(ctx context.Context, m *sandbox.Manager, owner str
 	if err != nil {
 		return failure(err), detail
 	}
+	pr.size = len(data)
 	return a.stagedResult(ctx, adm, name, data, detail)
 }
 
-func (a *api) stageDocumentExport(ctx context.Context, m *sandbox.Manager, owner string, args map[string]json.RawMessage) (mcp.Result, string) {
+func (a *api) stageDocumentExport(ctx context.Context, m *sandbox.Manager, owner string, args map[string]json.RawMessage, pr *stageProgress) (mcp.Result, string) {
 	var in struct {
 		Markdown string `json:"markdown"`
 		Target   string `json:"target"`
@@ -152,6 +166,7 @@ func (a *api) stageDocumentExport(ctx context.Context, m *sandbox.Manager, owner
 	if name != in.Name {
 		return exportFailure(codeInvalid, "the file name is not the one the document will have (it must have no characters that are not shown or that a name cannot hold, the extension .pdf, and at most 120 bytes)"), detail + " name=refused"
 	}
+	pr.name = name
 	// the render charges the member's minute; the stage is reserved first, so that a full sandbox renders nothing
 	adm, err := m.AdmitStage(owner, mcp.CallerOf(ctx).Client, false)
 	if err != nil {
@@ -162,6 +177,7 @@ func (a *api) stageDocumentExport(ctx context.Context, m *sandbox.Manager, owner
 	if failed != nil {
 		return *failed, detail
 	}
+	pr.size = len(data)
 	return a.stagedResult(ctx, adm, name, data, detail)
 }
 
@@ -192,9 +208,17 @@ func (a *api) stagedResult(ctx context.Context, adm *sandbox.Admission, name str
 	// the line and the count the platform's run reads (RUNBOOK section 8): the verdict, its detail word, what was checked, the size and the time; never a name or text
 	a.log.Info("check", "verdict", sd.Verdict, "detail", sd.Detail, "checked", sd.Checked, "size", sd.Size, "ms", time.Since(began).Milliseconds())
 	a.met.Observe("check", sd.Verdict, time.Since(began))
+	if sd.Verdict == files.VerdictCheckTimout {
+		sd.Stage = "" // nothing was kept
+	}
 	detail += " verdict=" + sd.Verdict + " sha256=" + short(sd.SHA256)
 	if sd.Verdict != files.VerdictOK {
-		return mcp.Result{Text: "the file was not accepted: " + sd.Verdict, Structured: map[string]any{"stagedDelivery": sd}}, detail
+		text := "the file was not accepted: " + sd.Verdict
+		if sd.Verdict == files.VerdictActive && strings.HasSuffix(strings.ToLower(st.Name), ".md") {
+			// Markdown is checked as it is written, the code in it too: a page of active HTML shown as an example is refused as one that is
+			text += " (a Markdown file with active HTML in it is not delivered, even as an example in code: deliver the code as a .txt file, or use document_export to make a PDF)"
+		}
+		return mcp.Result{Text: text, Structured: map[string]any{"stagedDelivery": sd}}, detail
 	}
 	return mcp.Result{Text: fmt.Sprintf("staged %d bytes for checking", sd.Size), Structured: map[string]any{"stagedDelivery": sd}}, detail
 }

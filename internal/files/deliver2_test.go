@@ -171,3 +171,109 @@ func TestAnInDocumentHyperlinkIsNotExternal(t *testing.T) {
 	mustRefuse(t, "a.docx", pkg{kind: "docx", rels: rel("file:///c:/x.exe#frag")}.bytes(), VerdictActive)
 	mustRefuse(t, "a.docx", pkg{kind: "docx", rels: rel(`\\srv\share\x#y`)}.bytes(), VerdictActive)
 }
+
+// 附四.1: names and content types correspond one to one; no part is skipped by its name or its type
+func TestPartNamesAndContentTypesCorrespond(t *testing.T) {
+	hdr := `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:hdr>`
+	ov := func(part, ct string) string { return `<Override PartName="/` + part + `" ContentType="` + ct + `"/>` }
+	for name, p := range map[string]pkg{
+		"a header called .rels, typed as a header": {kind: "docx", extra: []zent{{name: "word/header1.rels", data: []byte(xmlDecl + hdr)}}, ctXML: ov("word/header1.rels", "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml")},
+		"a .rels outside _rels, typed as rels":     {kind: "docx", extra: []zent{{name: "word/header1.rels", data: []byte(xmlDecl + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>`)}}, ctXML: ov("word/header1.rels", TypeRels)},
+		"a header typed as relationships":          {kind: "docx", extra: []zent{{name: "word/header1.xml", data: []byte(xmlDecl + hdr)}}, ctXML: ov("word/header1.xml", TypeRels)},
+		"a header typed as VML":                    {kind: "docx", extra: []zent{{name: "word/header1.xml", data: []byte(xmlDecl + hdr)}}, ctXML: ov("word/header1.xml", "application/vnd.openxmlformats-officedocument.vmlDrawing")},
+		"a .vml typed as a header":                 {kind: "docx", extra: []zent{{name: "word/drawings/v.vml", data: []byte("<xml/>")}}, ctXML: ov("word/drawings/v.vml", "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml")},
+		"an .odttf typed as anything":              {kind: "docx", extra: []zent{{name: "word/fonts/font1.odttf", data: []byte("fontbytes")}}, ctXML: ov("word/fonts/font1.odttf", "application/octet-stream")},
+		"an .fntdata typed as anything":            {kind: "pptx", extra: []zent{{name: "ppt/fonts/font1.fntdata", data: []byte("fontbytes")}}, ctXML: ov("ppt/fonts/font1.fntdata", "application/octet-stream")},
+		"an .odttf typed as xml":                   {kind: "docx", extra: []zent{{name: "word/fonts/font1.odttf", data: []byte("fontbytes")}}, ctXML: ov("word/fonts/font1.odttf", "application/xml")},
+	} {
+		t.Run(name, func(t *testing.T) { mustRefuse(t, "a."+p.kind, p.bytes(), VerdictActive) })
+	}
+	// the right pairs are fine
+	mustOK(t, "a.docx", pkg{kind: "docx", extra: []zent{{name: "word/fonts/font1.odttf", data: []byte("fontbytes")}}, ctXML: ov("word/fonts/font1.odttf", "application/vnd.openxmlformats-officedocument.obfuscatedFont")}.bytes())
+	mustOK(t, "a.pptx", pkg{kind: "pptx", extra: []zent{{name: "ppt/fonts/font1.fntdata", data: []byte("fontbytes")}}, ctXML: ov("ppt/fonts/font1.fntdata", "application/x-fontdata")}.bytes())
+	// every row of the table is held to
+	for ext, types := range PartExtTypes {
+		if len(types) == 0 || ext == "" {
+			t.Errorf("%q has no type", ext)
+		}
+	}
+}
+
+// peakHeap runs f and returns how far the heap went over where it began (GC at 10 %, sampled every 2 ms).
+func peakHeap(f func()) int64 {
+	old := debug.SetGCPercent(10)
+	defer debug.SetGCPercent(old)
+	runtime.GC()
+	var base runtime.MemStats
+	runtime.ReadMemStats(&base)
+	var peak atomic.Uint64
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		var m runtime.MemStats
+		for {
+			runtime.ReadMemStats(&m)
+			if m.HeapAlloc > peak.Load() {
+				peak.Store(m.HeapAlloc)
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
+		}
+	}()
+	f()
+	close(stop)
+	<-done
+	return int64(peak.Load()) - int64(base.HeapAlloc)
+}
+
+func utf16le(s string) []byte {
+	b := []byte{0xff, 0xfe}
+	for _, c := range s {
+		if c > 0xffff {
+			c -= 0x10000
+			hi, lo := 0xd800+(c>>10), 0xdc00+(c&0x3ff)
+			b = append(b, byte(hi), byte(hi>>8), byte(lo), byte(lo>>8))
+			continue
+		}
+		b = append(b, byte(c), byte(c>>8))
+	}
+	return b
+}
+
+// 附四.3: an XML part in UTF-16 is decoded as a stream and its ratio is checked as it is read: a 60 KiB package of 60 MiB peaked at 492 MiB
+func TestUtf16PartsAreStreamedAndTheirRatioIsCheckedWhileReading(t *testing.T) {
+	bomb := utf16le(`<?xml version="1.0" encoding="UTF-16"?><a>` + strings.Repeat("<b>x</b>", 60<<20/16) + `</a>`)
+	p := pkg{kind: "docx", extra: []zent{{name: "customXml/item1.xml", data: bomb}}}
+	data := p.bytes()
+	if len(data) > 400<<10 {
+		t.Fatalf("the package is %d bytes: not the shape of the attack", len(data))
+	}
+	var r *Refusal
+	used := peakHeap(func() { _, r = CheckDelivery("a.docx", data) })
+	t.Logf("a %d byte docx with a %d byte UTF-16 part: heap peak %d MiB over the base, %v", len(data), len(bomb), used>>20, r)
+	if r == nil || r.Verdict != VerdictTooLarge || r.Detail != "zip.ratio" {
+		t.Errorf("the bomb was not refused for its ratio: %v", r)
+	}
+	if used > 48<<20 {
+		t.Errorf("the heap grew by %d MiB", used>>20)
+	}
+	// a UTF-16 part that is only big is decoded without being held, surrogate pairs and all
+	var sb strings.Builder
+	sb.WriteString(`<?xml version="1.0" encoding="UTF-16"?><a>`)
+	for i := 0; sb.Len() < 6<<20; i++ {
+		fmt.Fprintf(&sb, "<b>item %d %d 报告 \U0001F600 %d</b>", i, i*7919%100003, i%97)
+	}
+	sb.WriteString(`</a>`)
+	big := pkg{kind: "docx", extra: []zent{{name: "customXml/item1.xml", data: utf16le(sb.String())}}}.bytes()
+	used = peakHeap(func() { _, r = CheckDelivery("a.docx", big) })
+	t.Logf("a %d byte docx with a 12 MiB UTF-16 part: heap peak %d MiB", len(big), used>>20)
+	if r != nil || used > 32<<20 {
+		t.Errorf("%v, heap %d MiB", r, used>>20)
+	}
+	// a broken surrogate pair is not well formed text
+	bad := pkg{kind: "docx", extra: []zent{{name: "customXml/item1.xml", data: append(utf16le(`<?xml version="1.0" encoding="UTF-16"?><a>`), 0x00, 0xd8, 0x61, 0x00, '<', 0, '/', 0, 'a', 0, '>', 0)}}}
+	mustRefuse(t, "a.docx", bad.bytes(), VerdictUnreadable)
+}

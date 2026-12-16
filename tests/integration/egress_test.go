@@ -33,7 +33,7 @@ func egressSetupWith(t *testing.T, serviceKey, key []byte, tenants string) *sand
 	t.Helper()
 	py := env("IDP_SANDBOX_PYTHON_IMAGE", "ghcr.io/idp-xyz/mirror:public.ecr.aws__docker__library__python__3.12-slim")
 	if err := exec.Command("docker", "info").Run(); err != nil {
-		t.Skip("no docker")
+		skipOrFail(t, "no docker")
 	}
 	build := exec.Command("bash", "../../deploy/build-egress.sh", "idp-sandbox-egress:test")
 	if out, err := build.CombinedOutput(); err != nil {
@@ -79,7 +79,7 @@ func egressSetupWith(t *testing.T, serviceKey, key []byte, tenants string) *sand
 	shell := env("IDP_SANDBOX_SHELL_IMAGE", "ghcr.io/idp-xyz/mirror:public.ecr.aws__docker__library__alpine__3.22")
 	eng, err := engine.New(env("IDP_SANDBOX_DOCKER_HOST", "unix:///var/run/docker.sock"), shell)
 	if err != nil {
-		t.Skip(err)
+		skipOrFail(t, err.Error())
 	}
 	eng.Owner = "test-" + suffix
 	eng.Runtime = os.Getenv("IDP_SANDBOX_RUNTIME")

@@ -6,7 +6,7 @@
 #   OFFICECLI_BINARY=file  a binary already downloaded (still checked against the pinned SHA-256)
 #   IDP_SANDBOX_CACHE=dir  where downloads are kept (default ~/.cache/idp-sandbox); a file already there is used when
 #                          it has the pinned SHA-256, so the build needs no network once the directory is filled
-#   BASE=image             the base (default python:3.12-slim, the python run image; the wheels are for CPython 3.12
+#   BASE=image             the base (default the platform mirror's python:3.12-slim, pinned there by digest, the python run image; the wheels are for CPython 3.12
 #                          on x86-64 glibc)
 #
 # Then point idp-sandbox at it: IDP_SANDBOX_OFFICE_IMAGE=<TAG>. officecli is github.com/iOfficeAI/OfficeCLI (Apache-2.0).
@@ -34,7 +34,7 @@ PINS=(
   "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9 fonts OFL.txt https://raw.githubusercontent.com/google/fonts/2894aab31764f10f29c421bdfd2340d3b382d384/ofl/notosanssc/OFL.txt"
 )
 TAG="${1:-idp-sandbox-office:$VERSION}"
-BASE="${BASE:-python:3.12-slim}"
+BASE="${BASE:-ghcr.io/idp-xyz/mirror:public.ecr.aws__docker__library__python__3.12-slim}"
 CACHE="${IDP_SANDBOX_CACHE:-$HOME/.cache/idp-sandbox}"
 has() { [[ -f "$2" ]] && echo "$1  $2" | sha256sum -c --quiet - 2>/dev/null; }   # has SHA256 FILE
 fetch() { # fetch SHA256 FILE URL: afterwards FILE holds the pinned bytes; downloaded only when it does not yet

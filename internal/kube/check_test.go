@@ -221,3 +221,29 @@ func TestReapRemovesLeftoverCheckJobsAndConfigMaps(t *testing.T) {
 		t.Error("the wrong ones were removed")
 	}
 }
+
+// 附四.6: the wait for a Job is counted from the moment the Job was created, not from when the wait began
+func TestTheWaitForAJobCountsFromItsCreation(t *testing.T) {
+	f := newFake(t, fixed(outcome{pull: "ContainerCreating"})) // a pod that is never running and never failed: only the clock ends the wait
+	k := f.newKube(t, func(c *Config) { c.Grace = 10 * time.Millisecond })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sp := checkIn(10)
+	sp.Timeout = 30 * time.Second
+	go func() { _, _ = k.RunCheck(ctx, sp) }()
+	var job string
+	for i := 0; i < 400 && job == ""; i++ {
+		time.Sleep(10 * time.Millisecond)
+		if js := f.created("jobs"); len(js) > 0 {
+			job = at(js[0], "metadata", "name").(string)
+		}
+	}
+	if job == "" {
+		t.Fatal("no Job was made")
+	}
+	begun := time.Now()
+	_, _, err := k.wait(context.Background(), job, 30*time.Second, time.Now().Add(-time.Hour)) // the Job is an hour old when this wait begins
+	if err == nil || time.Since(begun) > 2*time.Second {
+		t.Fatalf("%v after %v", err, time.Since(begun))
+	}
+}

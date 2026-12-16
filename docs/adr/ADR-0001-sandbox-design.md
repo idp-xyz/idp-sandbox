@@ -432,3 +432,30 @@ Kubernetes 上真实的 ConfigMap 分块挂载、gVisor RuntimeClass 与 `ulimit
 | 文档内超链接 | `TestAnInDocumentHyperlinkIsNotExternal` |
 | Python 一侧的新控制（分派、嵌套域、`Configuration`、`#` 链接、PI、NUL 填充、文字控制、ppaction、函数清单、逐文件预算、图表/表格/作者/透视文字、透视公式、Markdown 代码与 `<input>`、CSV 规则、对象流计数、`/Index` 上限、属性过滤） | `internal/filecheck/fixround_test.go` 与既有的攻击测试 |
 | 纵深防御（单独拿掉仍绿，两层一起拿掉才红）：XML 按类型或按字节判断、`_xll` 的三处 | 由对方一层覆盖，不算移除行 |
+
+## 第 3 轮修正（D60–D65；决策人委托维护方决定；依据 `delivered-files-design-v2.md` 附四）
+
+核实审查发现两个新的 B1 绕过、一处流式没有覆盖到的内存、CI 的缺口。每条先写测试、对旧代码看红，再改。
+
+**D60 部件名与内容类型一一对应（附四.1）。** Go 与 Python 各存一份"扩展名 ↔ 内容类型"表（`internal/files/parttypes.go`、`deploy/filecheck/filecheck` 的 `PART_TYPES`、`TYPE_ONLY_EXT`），`TestPartTypesTablesAreTheSameInGoAndPython` 保证两份相同：`.rels` 只能在 `_rels/` 下且是 relationships 类型，relationships 类型不能出现在别处；`.vml` 与 VML 类型互相独占；`.odttf`、`.fntdata` 必须是各自的字体类型；png/jpeg 的类型要对。对不上就拒（`ooxml.content_type`）。Python 不再按名字或类型跳过任何部件，所有 XML 部件都过域、结构与公式检查。审查的 PoC（`word/header1.rels` 里的 DDEAUTO、`xl/worksheets/sheet1.rels` 里的 `_xlfn.WEBSERVICE`、`header1.xml` 标成 relationships 或 VML）都被拒。测试：`TestPartNamesAndContentTypesCorrespond`（Go）、`TestAPartWhoseNameAndTypeDisagreeIsRefused`（Python）。
+
+**D61 Markdown 不再去掉代码再检查（撤销 D56 里的这一条，附四.2）。** 按 CommonMark，原始 HTML 优先于行内代码，HTML 块、列表项、信息串又各有规则，两边对代码范围的理解稍有不同就是解析差异。现在代码里的文字照样检查，`full` 里照样有代码文字。审查的 PoC（反引号属性的 `<img>`、`<div>` 里的围栏、被列表项结束的围栏、反引号信息串、用另一种围栏字符结束）全部被拒，`TestMarkdownCodeIsScannedLikeTheRest`。**已知的误拒**：带 `<script>` 等主动 HTML 的 `.md`（代码示例里的也一样）。拒绝文字对模型说：把代码交成 `.txt`，或用 `document_export` 出 PDF（`TestAMarkdownRefusalSaysToDeliverTheCodeAsTextOrAPdf`）。
+
+**D62 UTF-16 的 XML 流式解码（附四.3）。** `scanXML` 以前把整个 UTF-16 部件读进内存再转成字符串，比例到最后才查；一个 120 KB 的 docx 带 60 MiB 的 UTF-16 部件，堆峰值比基线高 418 MiB（审查测得 492 MiB）。现在 `utf16Reader` 边读边解码（代理对跨读取边界也对，半个代理对是错误），比例在读的过程中查。同一份 PoC：堆多 1 MiB，拒绝为 `too_large`/`zip.ratio`；12 MiB 的合法 UTF-16 部件堆多 1 MiB；最大的语料文件（6.1 MB 的 110k×10 表）Go 结构检查堆多 1 MiB。`TestUtf16PartsAreStreamedAndTheirRatioIsCheckedWhileReading`。"比例在读的过程中查"单独拿掉时，读完后的检查仍拒绝（纵深防御，内存由流式解码保证）。
+
+**D63 CI（附四.4）。** CI 构建 office 镜像（`make office-image`），依赖它的测试真的跑；所有普通的 `t.Skip` 改成 `skipOrFail`（`tests/integration`、`internal/office`；`CI=true` 时算失败；留下的 `t.Skip` 只有 `-short` 的 120,000 行测试、`sh` 不存在、以及由 `tests/kind`、`deploy/e2e.sh` 自己的脚本驱动的 `tests/kube`、`tests/e2e`）。filecheck、corpusgen、office 三个构建脚本的 `BASE` 默认值改成镜像仓库的 python 3.12-slim（摘要由平台 `releases/mirror-images.yaml` 固定）；`deploy/check-images.sh` 查所有 Dockerfile 的 `FROM`、`ARG` 默认值与脚本的 `BASE` 默认值，CI 与 `TestEveryBaseImageIsTheMirrorsAndTheCheckSeesAFloatingOne` 都跑它。一次 `CI=true` 的完整运行：850 个测试，SKIP 0。
+
+**D64 超时的答复符合契约（附四.5）。** 总截止时间到了的答复：`name`、`size`（读到什么填什么，没读到是 0）、`mediaType` 填好，没有 `stage`，`sha256` 已知才填；`stage` 现在是 `omitempty`，check_timeout 的结果也不带 `stage`。`tests/corpus/stage_results.json` 加了 `check_timeout` 一例（共五例），`TestAStagingCallHasADeadlineOfItsOwn` 与 `TestTheStageResultsGolden` 钉住。
+
+**D65 小问题（附四.6）。** 等 Job 从创建那一刻起计时（`TestTheWaitForAJobCountsFromItsCreation`）；旗标关着时 Workspace 5xx 的错误文字与原来逐字相同（只是这个错误同时是 `ErrNoAnswer`，`unknown` 类型）；ingest 的保护只看名字（`IDP_SANDBOX_OWNER=ingest`），写进 RUNBOOK §8。
+
+### 本轮的移除行
+| 控制 | 变红的测试 |
+|---|---|
+| 表：扩展名 → 类型；类型 → 唯一的扩展名；`.rels` 只在 `_rels/` | `TestPartNamesAndContentTypesCorrespond` |
+| 超时答复不带 stage | `TestAStagingCallHasADeadlineOfItsOwn`、`TestTheStageResultsGolden` |
+| Markdown 拒绝文字 | `TestAMarkdownRefusalSaysToDeliverTheCodeAsTextOrAPdf` |
+| 等待从 Job 创建起算 | `TestTheWaitForAJobCountsFromItsCreation` |
+| 5xx 是 `delivery_unknown` | `TestADeliveryThatMayHaveBeenTakenIsNotAFailure` |
+| 流式 UTF-16 | 对旧代码跑新测试：418 MiB（红） |
+| Python 一侧（表、`.rels` 位置、Markdown 代码不再去掉） | 见 `internal/filecheck/fixround_test.go`；Python 里"跳过"收窄后的那条是纵深防御，由表覆盖 |

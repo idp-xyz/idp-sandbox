@@ -172,7 +172,7 @@ func scriptPath(t *testing.T, name string) string {
 func py(t *testing.T, dir string, env []string, tool string, args ...string) (string, string, int) {
 	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3")
+		skipOrFail(t, "python3")
 	}
 	cmd := exec.Command("python3", append([]string{"-W", "error", scriptPath(t, tool)}, args...)...)
 	cmd.Dir = dir

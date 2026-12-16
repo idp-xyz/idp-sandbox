@@ -135,19 +135,26 @@ func (c *Client) Put(ctx context.Context, ticket, name, mediaType string, data [
 		return File{}, fmt.Errorf("%w: %v", ErrNoAnswer, err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 500 { // the Workspace failed on its side: the file may have been taken
-		return File{}, fmt.Errorf("%w: HTTP %d", ErrNoAnswer, resp.StatusCode)
-	}
 	if err := status(resp); err != nil {
+		if resp.StatusCode >= 500 { // the Workspace failed on its side: the file may have been taken
+			return File{}, unknown{err}
+		}
 		return File{}, err
 	}
 	var f File
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&f); err != nil || f.Ref == "" {
 		// a 2xx whose body is not the file's record: it was taken, and what it is called is not known
-		return File{}, fmt.Errorf("%w: the answer has no file reference", ErrNoAnswer)
+		return File{}, unknown{errors.New("the Workspace's answer has no file reference")}
 	}
 	return f, nil
 }
+
+// unknown is an error that says in its own words what it always did, and is also ErrNoAnswer: the outcome of the delivery is not known.
+type unknown struct{ err error }
+
+func (u unknown) Error() string        { return u.err.Error() }
+func (u unknown) Unwrap() error        { return u.err }
+func (u unknown) Is(target error) bool { return target == ErrNoAnswer }
 
 func status(resp *http.Response) error {
 	switch {

@@ -12,7 +12,7 @@ import (
 
 func TestSheetskelPrintsNamesRangeAndHeader(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3")
+		skipOrFail(t, "python3")
 	}
 	dir := t.TempDir()
 	xlsx := filepath.Join(dir, "报价.xlsx")
