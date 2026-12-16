@@ -1,0 +1,13 @@
+{
+ "case": "xlsx_op_mailto_hyperlink",
+ "name": "xlsx_op_mailto_hyperlink.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet",
+  "财务部",
+  "邮件链接",
+  "财务部",
+  "联系我们",
+  "mailto:a@example.com"
+ ]
+}

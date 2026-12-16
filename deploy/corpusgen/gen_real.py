@@ -197,6 +197,20 @@ def docx_cases():
     p._p.append(h2)
     add("docx_pd_hyperlinks", "docx", save(d), "python-docx")
 
+    # must be refused with phone redaction on (golden `expect`): a real mainland mobile number, in a paragraph and in a cell
+    d = Document()
+    core(d, "联系方式", "办公助手")
+    d.add_paragraph("请致电 13812345678 联系张经理。")
+    t = d.add_table(rows=1, cols=2)
+    t.cell(0, 0).text, t.cell(0, 1).text = "手机", "13912345678"
+    add("docx_pd_mobile_number", "docx", save(d), "python-docx")
+
+    # must be refused with card redaction on (golden `expect`): a Luhn-valid number of a known issuer (UnionPay 62), grouped by four
+    d = Document()
+    core(d, "付款信息", "办公助手")
+    d.add_paragraph("银行卡：6222 0212 3456 7894")
+    add("docx_pd_card_number", "docx", save(d), "python-docx")
+
     d = Document()
     core(d, "带目录的文档", "办公助手")
     p = d.add_paragraph()
@@ -318,9 +332,15 @@ def xlsx_cases():
     ws["A2"], ws["A2"].hyperlink = "工作簿内的链接", "#Sheet2!A1"
     ws["A3"] = "位置链接"
     ws["A3"].hyperlink = Hyperlink(ref="A3", location="Sheet2!A1", display="位置链接")
-    ws["A4"], ws["A4"].hyperlink = "邮件", "mailto:a@example.com"
-    ws["A5"] = '=HYPERLINK("https://example.com/b","公式链接")'
+    ws["A4"] = '=HYPERLINK("https://example.com/b","公式链接")'
     add("xlsx_op_inworkbook_hyperlink", "xlsx", save(wb), "openpyxl")
+
+    # must be refused when email redaction is on (golden `expect`): a mailto link carries an address
+    wb = openpyxl.Workbook()
+    props(wb, "邮件链接")
+    ws = wb.active
+    ws["A1"], ws["A1"].hyperlink = "联系我们", "mailto:a@example.com"
+    add("xlsx_op_mailto_hyperlink", "xlsx", save(wb), "openpyxl")
 
     wb = openpyxl.Workbook()
     props(wb, "图表")

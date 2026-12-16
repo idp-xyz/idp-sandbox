@@ -11,13 +11,11 @@
   "外部链接",
   "工作簿内的链接",
   "位置链接",
-  "邮件",
   "https://example.com/b",
   "公式链接",
   "位置链接",
   "https://example.com/a?x=1&y=2",
   "#Sheet2!A1",
-  "mailto:a@example.com",
   "第二页"
  ]
 }

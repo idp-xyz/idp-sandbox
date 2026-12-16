@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -197,6 +198,17 @@ type formFile struct {
 	Segments []string `json:"segments"`
 }
 
+// mustRefuse names the corpus files that a redaction must refuse, by case, and the kind of redaction (HOST's per-segment check with every redaction on): the
+// golden form carries it as "expect" ("refused:email", "refused:phone", "refused:card"). Every other form must be delivered with all of them on. A file with an
+// address, a real mobile number or a card number in it is refused, and rightly: those cases are here so that the refusal is tested as well.
+var emailLike = regexp.MustCompile(`[A-Za-z0-9._+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+`)
+
+var mustRefuse = map[string]string{
+	"xlsx_op_mailto_hyperlink": "refused:email",
+	"docx_pd_mobile_number":    "refused:phone",
+	"docx_pd_card_number":      "refused:card",
+}
+
 // The forms of the corpus are written as JSON, one file per case, for HOST's per-segment check to be exercised with them
 // (tests/corpus/forms/<case>.json; IDP_CORPUS_WRITE_FORMS=1 writes them, otherwise they are compared: a changed form is a changed
 // contract and shows in the diff).
@@ -208,8 +220,9 @@ func TestCorpusFormsMatchTheGoldenFiles(t *testing.T) {
 		_ = os.MkdirAll(dir, 0o755)
 	}
 	type entry struct {
-		Name string `json:"name"`
-		Full string `json:"full"`
+		Name   string `json:"name"`
+		Full   string `json:"full"`
+		Expect string `json:"expect,omitempty"`
 	}
 	var all []entry
 	defer func() {
@@ -235,7 +248,14 @@ func TestCorpusFormsMatchTheGoldenFiles(t *testing.T) {
 			continue
 		}
 		o := okFull(t, f.Ext, f.data)
-		all = append(all, entry{f.Name, o.Full})
+		all = append(all, entry{f.Name, o.Full, mustRefuse[f.Case]})
+		if want := map[string]string{"refused:email": "mailto:a@example.com", "refused:phone": "13812345678", "refused:card": "6222 0212 3456 7894"}[mustRefuse[f.Case]]; want != "" {
+			if !strings.Contains(o.Full, want) {
+				t.Errorf("%s is to be refused but its form does not carry %q", f.Case, want)
+			}
+		} else if emailLike.MatchString(o.Full) {
+			t.Errorf("%s carries an address and is not marked to be refused: %q", f.Case, emailLike.FindString(o.Full))
+		}
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
 		enc.SetEscapeHTML(false)
