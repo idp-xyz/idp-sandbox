@@ -71,7 +71,7 @@ func transferTools(a *api, m *sandbox.Manager, fc *files.Client) []mcp.Tool {
 		{Name: "sandbox_export_file",
 			Description: fmt.Sprintf("Deliver a file from a workspace to the member: they see it on this request and can download it (up to %d MiB; .docx .xlsx .pptx .pdf .csv .txt .md .png .jpg). Set target to output. name is the file name they see (default: the file's own name).", cfg.MaxTransferBytes>>20),
 			InputSchema: obj(map[string]any{"workspaceId": idProp(), "path": pathProp, "target": ticketProp("idp-delivery", "output"),
-				"name": map[string]any{"type": "string", "minLength": 1, "maxLength": 200, "description": "The file name the member sees, for example 报价单-修订.docx."}},
+				"name": map[string]any{"type": "string", "minLength": 1, "maxLength": 200, "format": "idp-file-name", "description": "The file name the member sees, for example 报价单-修订.docx."}},
 				"workspaceId", "path", "target"),
 			Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
 			Call: a.wrap("sandbox_export_file", func(ctx context.Context, owner string, args map[string]json.RawMessage) (mcp.Result, string) {

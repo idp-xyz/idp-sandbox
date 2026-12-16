@@ -108,7 +108,7 @@ func TestFilesComeInAndGoOutByteForByte(t *testing.T) {
 	ts, wts := transferServer(t, binfake{f}, ws)
 	defer ts.Close()
 	defer wts.Close()
-	if l := toolNames(t, ts); !strings.Contains(l, "sandbox_import_file") || !strings.Contains(l, "sandbox_export_file") || !strings.Contains(l, `"format":"idp-attachment"`) || !strings.Contains(l, `"format":"idp-delivery"`) {
+	if l := toolNames(t, ts); !strings.Contains(l, "sandbox_import_file") || !strings.Contains(l, "sandbox_export_file") || !strings.Contains(l, `"format":"idp-attachment"`) || !strings.Contains(l, `"format":"idp-delivery"`) || !strings.Contains(l, `"format":"idp-file-name"`) {
 		t.Fatalf("the transfer tools are not offered: %s", l)
 	}
 	id := callAs(t, ts, "bob", "sandbox_create", nil)["structuredContent"].(map[string]any)["workspaceId"].(string)

@@ -288,3 +288,12 @@ HOST 现在算出最终交付的名字并总是显式传 `name`。沙箱只在�
 | 不显示字符是属性 | 回到只有 Cf | TestEveryCharacterThatIsNotShownIsTakenOutOfAName |
 | `sandbox_export_file` 只接受不变的名字 | 不检查 | TestAnExportNameTheFilterWouldChangeIsRefused |
 | `document_export` 只接受 `ExportName` 的结果 | 不检查 | TestADocumentExportNameThatExportNameWouldChangeIsRefused |
+
+## 名字属性带标记（D43；决策人委托维护方决定；idp-host D265 配套）
+
+HOST 只把最终名字写进 schema 里带标记的属性，不再靠属性名猜：`sandbox_export_file` 的 `name` 声明 `format: "idp-file-name"`，`document_export` 的 `name` 声明 `format: "idp-pdf-name"`（原来是 `idp-member-text`；`markdown` 仍是，所以 HOST 对这个工具的成员文字检查不变）。目录因此变了，网关会报漂移（D51）：**先升 HOST（新旧 schema 都接受，没有标记的这两个工具按工具名处理并记日志），再升沙箱，然后在网关上重新批准目录。** `testdata/catalog_office_files.json` 是有意改的。
+
+| 防御 | 移除 | 变红的测试 |
+|---|---|---|
+| `document_export` 的名字标记 | 去掉 | TestExportSchemaAndAnnotations、TestExportOffMeansTheCatalogIsUnchanged |
+| `sandbox_export_file` 的名字标记 | 去掉 | TestFilesComeInAndGoOutByteForByte、TestExportOffMeansTheCatalogIsUnchanged |

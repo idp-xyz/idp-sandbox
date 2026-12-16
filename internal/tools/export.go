@@ -41,7 +41,7 @@ func exportTool(a *api, m *sandbox.Manager, fc *files.Client) mcp.Tool {
 			"markdown": map[string]any{"type": "string", "minLength": 1, "maxLength": sandbox.ExportInputMax, "format": "idp-member-text",
 				"description": "The document, as Markdown (headings, paragraphs, lists, tables, code, quotes, links). Pictures and HTML are not carried over; a title can go in front matter (title: ...)."},
 			"target": map[string]any{"type": "string", "minLength": 1, "maxLength": 8192, "format": "idp-delivery", "description": "output"},
-			"name":   map[string]any{"type": "string", "minLength": 1, "maxLength": 200, "format": "idp-member-text", "description": "The file name the member sees, for example 季度报告. The extension .pdf is set for you."},
+			"name":   map[string]any{"type": "string", "minLength": 1, "maxLength": 200, "format": "idp-pdf-name", "description": "The file name the member sees, for example 季度报告. The extension .pdf is set for you."},
 		}, "markdown", "target", "name"),
 		Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
 		Call: a.wrap("document_export", func(ctx context.Context, owner string, args map[string]json.RawMessage) (mcp.Result, string) {

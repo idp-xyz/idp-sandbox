@@ -206,7 +206,7 @@ func TestExportSchemaAndAnnotations(t *testing.T) {
 	wantSchema := `{"type":"object","additionalProperties":false,"required":["markdown","target","name"],"properties":{
 	  "markdown":{"type":"string","minLength":1,"maxLength":262144,"format":"idp-member-text","description":"The document, as Markdown (headings, paragraphs, lists, tables, code, quotes, links). Pictures and HTML are not carried over; a title can go in front matter (title: ...)."},
 	  "target":{"type":"string","minLength":1,"maxLength":8192,"format":"idp-delivery","description":"output"},
-	  "name":{"type":"string","minLength":1,"maxLength":200,"format":"idp-member-text","description":"The file name the member sees, for example 季度报告. The extension .pdf is set for you."}}}`
+	  "name":{"type":"string","minLength":1,"maxLength":200,"format":"idp-pdf-name","description":"The file name the member sees, for example 季度报告. The extension .pdf is set for you."}}}`
 	var want any
 	if err := json.Unmarshal([]byte(wantSchema), &want); err != nil {
 		t.Fatal(err)
