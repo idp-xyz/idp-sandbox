@@ -88,10 +88,15 @@ func transferTools(a *api, m *sandbox.Manager, fc *files.Client) []mcp.Tool {
 				if err := files.For(in.Target, "write", owner); err != nil {
 					return mcp.Result{Text: err.Error(), IsError: true}, detail + " ticket=refused"
 				}
-				name := files.SafeName(in.Name)
-				if name == "" {
-					name = files.SafeName(path.Base(in.Path))
+				// D41: the name the HOST checked is the name delivered, or nothing is: a name its filter would change, given or derived from the path, is refused
+				named := in.Name
+				if files.SafeName(named) == "" {
+					named = path.Base(in.Path)
 				}
+				if files.NameFilterChanges(named) {
+					return mcp.Result{Text: "the file name has characters that are not allowed in a name (control or invisible characters, or / : * ? \" < > |); give a name without them", IsError: true}, detail + " name=refused"
+				}
+				name := files.SafeName(named)
 				data, err := m.GetBytes(ctx, owner, in.WorkspaceID, in.Path)
 				if err != nil {
 					return failure(err), detail

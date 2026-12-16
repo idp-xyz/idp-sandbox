@@ -202,3 +202,27 @@ func TestExportNameStripsEveryFormatCharacter(t *testing.T) {
 		}
 	}
 }
+
+// D41: the sandbox cleans a name as the Workspace does, format characters (Unicode Cf) included, and says when its cleaning of the characters changes the name.
+func TestSafeNameTakesFormatCharactersOutLikeTheWorkspace(t *testing.T) {
+	for in, want := range map[string]string{
+		"J2BL\u200bOCK.docx":     "J2BLOCK.docx",
+		"invoice\u202efdp.exe":   "invoicefdp.exe",
+		"a\u00adb\u2060c\ufeffd": "abcd",
+		"x\U000E0041y.md":        "xy.md",
+		"\u200b\u202e":           "",
+		"plain 报价单.docx":         "plain 报价单.docx",
+	} {
+		if got := SafeName(in); got != want {
+			t.Errorf("SafeName(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for in, want := range map[string]bool{
+		"ok.docx": false, "报价单 (2).docx": false, "../ok.docx": false, `a\b\ok.docx`: false, " ok.docx ": false,
+		`J2BL"OCK.docx`: true, "J2BL\u200bOCK.docx": true, "a?b": true, "a\x00b": true, "x:y": true, "a\u202eb": true, "a|b": true,
+	} {
+		if got := NameFilterChanges(in); got != want {
+			t.Errorf("NameFilterChanges(%q) = %v, want %v", in, got, want)
+		}
+	}
+}

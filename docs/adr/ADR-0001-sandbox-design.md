@@ -256,3 +256,19 @@
 | D40 | 渲染超时又叫 `timeout` | `TestExportErrorCodes`、`TestOwnerQuotaAndRenderTimeoutHaveTheirOwnCodes` |
 
 上面 D32、D33 的 `md` 行与对应的测试（`TestExportMarkdownRunsTheSameSanitiser`、`TestExportMarkdownIsSanitisedLikeThePDF`、`TestExportMarkdownLeftoversAreHarmless`）随 `--export-md` 一起删除，不再适用；D33 的线性扫描、分块与排版上限只留 PDF 的部分（`TestExportAdversarialInputsAreLinear` 现在只测 `--dump --export`）。
+
+## 交付的文件名与 HOST 检查的名字一致（D41；决策人委托维护方决定；HOST 的 D236–D239 配套）
+
+HOST 在交付前按终名检查文件名。沙箱必须交付的就是被检查的名字，否则成员看到的不是被检查的。
+
+- `files.SafeName` 与 Workspace 的对齐：去掉所有格式字符（Cf）。
+- `files.NameFilterChanges(name)`：字符过滤会从名字（最后一段路径）里拿走字符时为真。
+- `sandbox_export_file`：给定的名字，或名字清理后为空时从 `path` 派生的名字，只要过滤会改变它，就拒绝交付（`IsError`，detail `name=refused`），而不是交付一个改过的名字。
+
+测试（先红）：`TestSafeNameTakesFormatCharactersOutLikeTheWorkspace`、`TestAnExportNameTheFilterWouldChangeIsRefused`（5 种情形原先都被交付）。
+
+| 防御 | 移除 | 变红的测试 |
+|---|---|---|
+| SafeName 去 Cf | 去掉 | TestSafeNameTakesFormatCharactersOutLikeTheWorkspace、TestAnExportNameTheFilterWouldChangeIsRefused |
+| 过滤会改变则拒绝 | 不拒绝 | TestAnExportNameTheFilterWouldChangeIsRefused |
+| 派生名同样检查 | 不检查 | 同上 |

@@ -220,3 +220,45 @@ func TestAnImportSpendsTheTicketOnlyWhenTheFileCanLand(t *testing.T) {
 		t.Fatal("the first import is no longer there")
 	}
 }
+
+// D41: the sandbox does not deliver a file under a name its character filter would change, one it was given or one it derives from the path: the name
+// the HOST checked is the name the member sees, or the file is not delivered.
+func TestAnExportNameTheFilterWouldChangeIsRefused(t *testing.T) {
+	f := &fake{files: map[string][]byte{}}
+	ws := &workspaceFiles{in: docx(t, "x"), inName: "quote.docx"}
+	ts, wts := transferServer(t, binfake{f}, ws)
+	defer ts.Close()
+	defer wts.Close()
+	id := callAs(t, ts, "bob", "sandbox_create", nil)["structuredContent"].(map[string]any)["workspaceId"].(string)
+	out := docx(t, "x")
+	for _, p := range []string{"out/a.docx", "out/J2BL\u200bOCK.docx", `out/J2BL"OCK.docx`} {
+		f.files["idp-sbx-"+id+"/"+p] = out
+	}
+	deliver := func(path, name string) map[string]any {
+		args := map[string]any{"workspaceId": id, "path": path, "target": ticket("acme", "bob", "write")}
+		if name != "" {
+			args["name"] = name
+		}
+		ws.delivered, ws.name = nil, ""
+		return callAs(t, ts, "bob", "sandbox_export_file", args)
+	}
+	for name, c := range map[string][2]string{
+		"a name with a quote":                  {"out/a.docx", `J2BL"OCK.docx`},
+		"a name with a zero-width space":       {"out/a.docx", "J2BL\u200bOCK.docx"},
+		"a name with a bidi override":          {"out/a.docx", "J2BL\u202eOCK.docx"},
+		"a derived name with a zero-width one": {"out/J2BL\u200bOCK.docx", ""},
+		"a derived name with a quote":          {`out/J2BL"OCK.docx`, ""},
+	} {
+		r := deliver(c[0], c[1])
+		if r["isError"] != true || ws.delivered != nil {
+			t.Errorf("%s: %v (delivered %d bytes)", name, r, len(ws.delivered))
+		}
+	}
+	// a name the filter leaves alone is delivered as it is, a directory part cut off as before
+	if r := deliver("out/a.docx", "../报价单 (2).docx"); r["isError"] != nil || ws.name != "报价单 (2).docx" {
+		t.Fatalf("%v %q", r, ws.name)
+	}
+	if r := deliver("out/a.docx", ""); r["isError"] != nil || ws.name != "a.docx" {
+		t.Fatalf("%v %q", r, ws.name)
+	}
+}

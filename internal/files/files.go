@@ -250,12 +250,35 @@ func Check(name string, data []byte) error {
 	return nil
 }
 
+// keepRune says whether a character may be in a delivered file's name: not a control character, not a line separator, not a format character (Unicode
+// category Cf: the zero-width and bidirectional controls, the soft hyphen, the byte order mark, the tag characters, which make a name read otherwise
+// than it is: idp-workspace's SafeName takes them out too, D41), and not one of / : * ? " < > |.
+func keepRune(r rune) bool {
+	return r >= 0x20 && r != 0x7f && !(r >= 0x80 && r < 0xa0) && r != 0x2028 && r != 0x2029 && !unicode.Is(unicode.Cf, r) && !strings.ContainsRune(`/:*?"<>|`, r)
+}
+
+func baseOf(name string) string {
+	return path.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
+}
+
+// NameFilterChanges reports whether the character filter of SafeName takes a character out of the name (its last path element). A name the HOST
+// checked is delivered as it was checked or not at all: when the filter would change it, what the member would see is not what was checked, and the
+// delivery is refused, a name derived from the path included.
+func NameFilterChanges(name string) bool {
+	for _, r := range baseOf(name) {
+		if !keepRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // SafeName keeps a delivered file's name to one path element of printable characters.
 func SafeName(name string) string {
-	name = path.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
+	name = baseOf(name)
 	var b strings.Builder
 	for _, r := range name {
-		if r >= 0x20 && r != 0x7f && !(r >= 0x80 && r < 0xa0) && r != 0x2028 && r != 0x2029 && !strings.ContainsRune(`/:*?"<>|`, r) {
+		if keepRune(r) {
 			b.WriteRune(r)
 		}
 	}
