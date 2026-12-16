@@ -71,32 +71,9 @@ func exportTool(a *api, m *sandbox.Manager, fc *files.Client) mcp.Tool {
 			if name != in.Name {
 				return exportFailure(codeInvalid, "the file name is not the one the document will have (it must have no characters that are not shown or that a name cannot hold, the extension .pdf, and at most 120 bytes)"), detail + " name=refused"
 			}
-			data := []byte(in.Markdown)
-			{
-				res, err := m.RunExport(ctx, owner, data)
-				switch {
-				case errors.Is(err, sandbox.ErrRateLimited):
-					return exportFailure(codeRateLimited, err.Error()), detail
-				case errors.Is(err, sandbox.ErrExportBusy):
-					return exportFailure(codeCapacity, err.Error()), detail
-				case errors.Is(err, sandbox.ErrInvalid), errors.Is(err, sandbox.ErrNoCaller):
-					return exportFailure(codeInvalid, err.Error()), detail
-				case err != nil:
-					a.log.Warn("export", "err", err)
-					return exportFailure(codeRenderFailed, "the document could not be made; try again later"), detail
-				}
-				detail += fmt.Sprintf(" exit=%d ms=%d", res.Run.ExitCode, res.Run.Duration.Milliseconds())
-				switch {
-				case res.Run.TimedOut:
-					return exportFailure(codeRenderTimeout, "making the document took too long; shorten the document (fewer or smaller tables, less text)"), detail
-				case res.Run.ExitCode == 3:
-					return exportFailure(codeTooLarge, fmt.Sprintf("the Markdown is larger than %d KiB; shorten it", sandbox.ExportInputMax>>10)), detail
-				case res.Run.ExitCode == 4:
-					return exportFailure(codeTooLarge, "the document would run to more than 50 pages; shorten it or split it into several documents"), detail
-				case res.Run.ExitCode != 0 || res.Run.OOMKilled || len(res.Data) == 0:
-					return exportFailure(codeRenderFailed, "the document could not be made from this Markdown"+firstLine(res.Run.Stderr)), detail
-				}
-				data = res.Data
+			data, failed, detail := a.render(ctx, m, owner, in.Markdown, detail)
+			if failed != nil {
+				return *failed, detail
 			}
 			out, detail, code := a.deliveredFile(ctx, fc, in.Target, name, data, detail)
 			if code != "" {
@@ -104,6 +81,38 @@ func exportTool(a *api, m *sandbox.Manager, fc *files.Client) mcp.Tool {
 			}
 			return out, detail
 		})}
+}
+
+// render makes the PDF of the Markdown (one fixed command, no network, within the time limit). A failure comes back as the result to give the model.
+func (a *api) render(ctx context.Context, m *sandbox.Manager, owner, markdown, detail string) ([]byte, *mcp.Result, string) {
+	fail := func(code, text string) ([]byte, *mcp.Result, string) {
+		r := exportFailure(code, text)
+		return nil, &r, detail
+	}
+	res, err := m.RunExport(ctx, owner, []byte(markdown))
+	switch {
+	case errors.Is(err, sandbox.ErrRateLimited):
+		return fail(codeRateLimited, err.Error())
+	case errors.Is(err, sandbox.ErrExportBusy):
+		return fail(codeCapacity, err.Error())
+	case errors.Is(err, sandbox.ErrInvalid), errors.Is(err, sandbox.ErrNoCaller):
+		return fail(codeInvalid, err.Error())
+	case err != nil:
+		a.log.Warn("export", "err", err)
+		return fail(codeRenderFailed, "the document could not be made; try again later")
+	}
+	detail += fmt.Sprintf(" exit=%d ms=%d", res.Run.ExitCode, res.Run.Duration.Milliseconds())
+	switch {
+	case res.Run.TimedOut:
+		return fail(codeRenderTimeout, "making the document took too long; shorten the document (fewer or smaller tables, less text)")
+	case res.Run.ExitCode == 3:
+		return fail(codeTooLarge, fmt.Sprintf("the Markdown is larger than %d KiB; shorten it", sandbox.ExportInputMax>>10))
+	case res.Run.ExitCode == 4:
+		return fail(codeTooLarge, "the document would run to more than 50 pages; shorten it or split it into several documents")
+	case res.Run.ExitCode != 0 || res.Run.OOMKilled || len(res.Data) == 0:
+		return fail(codeRenderFailed, "the document could not be made from this Markdown"+firstLine(res.Run.Stderr))
+	}
+	return res.Data, nil, detail
 }
 
 // firstLine is what the converter said, for the model: the first line of its stderr (the converter's own words, which

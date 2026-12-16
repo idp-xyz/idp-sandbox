@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"idp-sandbox/internal/filecheck"
 )
 
 // Language is a runtime the caller may pick. The images are the operator's; a caller never names one.
@@ -59,6 +61,17 @@ type Config struct {
 	MaxExports int
 	// ExportsPerMinute is how many exports one member may make in a minute.
 	ExportsPerMinute int
+
+	// StagedDelivery turns on the two-stage delivery of files (delivered-files-design-v2.md): the two export tools stage and check a file,
+	// and sandbox_delivery_commit and sandbox_delivery_discard deliver or drop it. Off by default, and never on the ingest instance.
+	StagedDelivery bool
+	// FilecheckImage is the extractor's image (deploy/filecheck).
+	FilecheckImage string
+	// The limits of staging (v2 section 2.6): stages held in memory in all and per member, checks running at once, the queue for them and its wait,
+	// how long a stage lives, how long one is safe from eviction (HOST's check budget), and the extractor's time and memory.
+	MaxStages, MaxStagesPerOwner, MaxChecks, CheckQueue int
+	CheckQueueWait, StageTTL, CheckBudget, CheckTimeout time.Duration
+	CheckMemoryBytes                                    int64
 }
 
 // DefaultConfig is conservative: 256 MiB, one CPU, 64 processes, 20 s, 64 KiB of output, 64 MiB workspace.
@@ -77,6 +90,8 @@ func DefaultConfig(pythonImage, shellImage string) Config {
 		MaxWorkspaces: 64, MaxPerOwner: 8, RequireOwner: true, MaxConcurrent: 8, IdleTTL: 30 * time.Minute, MaxLifetime: 4 * time.Hour,
 		MaxCodeBytes: 256 << 10, MaxFileBytes: 1 << 20, MaxTransferBytes: 25 << 20, Namespace: "idp-sbx-",
 		MaxExports: 4, ExportsPerMinute: 6,
+		MaxStages: 8, MaxStagesPerOwner: 2, MaxChecks: 2, CheckQueue: 4, CheckQueueWait: 5 * time.Second, StageTTL: 5 * time.Minute, CheckBudget: 60 * time.Second,
+		CheckTimeout: 20 * time.Second, CheckMemoryBytes: 512 << 20,
 	}
 }
 
@@ -97,6 +112,13 @@ type Manager struct {
 	workspaces map[string]*workspace
 	slots      chan struct{}
 
+	stageMu  sync.Mutex
+	stages   map[string]*stage
+	checking map[string]bool // members with an extractor running
+	queued   int             // checks waiting for the pool
+	runner   filecheck.Runner
+	checks   chan struct{} // the extractor pool
+
 	exportMu    sync.Mutex
 	exportsLive int                    // export workspaces now, against Config.MaxExports
 	exportTimes map[string][]time.Time // per owner, the exports of the last minute
@@ -111,7 +133,7 @@ func New(ctx context.Context, cfg Config, be Backend, log *slog.Logger) (*Manage
 		return nil, fmt.Errorf("sweep: %w", err)
 	}
 	return &Manager{cfg: cfg, be: be, log: log, now: time.Now, workspaces: map[string]*workspace{}, exportTimes: map[string][]time.Time{},
-		slots: make(chan struct{}, cfg.MaxConcurrent)}, nil
+		slots: make(chan struct{}, cfg.MaxConcurrent), stages: map[string]*stage{}, checking: map[string]bool{}, checks: make(chan struct{}, max(cfg.MaxChecks, 1))}, nil
 }
 
 // Config returns the effective configuration (for the tool descriptions).

@@ -281,6 +281,9 @@ func NewWithFiles(m *sandbox.Manager, log *slog.Logger, met Metrics, fc *files.C
 		if _, office := cfg.Languages["office"]; office && cfg.DocumentExport {
 			tools = append(tools, exportTool(a, m, fc))
 		}
+		if m.StagedDelivery() {
+			tools = stagedTools(a, m, fc, tools)
+		}
 	}
 	return tools
 }

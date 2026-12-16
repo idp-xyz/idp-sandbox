@@ -51,6 +51,8 @@ var (
 	ErrTicket   = errors.New("the file reference is not valid for this run (use the attachment or output reference you were given)")
 	ErrNotYours = errors.New("the file reference belongs to someone else")
 	ErrTooLarge = errors.New("the file is larger than the transfer limit")
+	// ErrNoAnswer is a Workspace that did not answer a delivery: the file may or may not have been taken, so it is not sent again (v2 section 2.6).
+	ErrNoAnswer = errors.New("the Workspace did not answer")
 )
 
 // Claims is what this side reads from a ticket, without verifying it (the Workspace does): whose it is.
@@ -130,7 +132,7 @@ func (c *Client) Put(ctx context.Context, ticket, name, mediaType string, data [
 	req.Header.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return File{}, fmt.Errorf("the Workspace did not answer: %w", err)
+		return File{}, fmt.Errorf("%w: %v", ErrNoAnswer, err)
 	}
 	defer resp.Body.Close()
 	if err := status(resp); err != nil {
