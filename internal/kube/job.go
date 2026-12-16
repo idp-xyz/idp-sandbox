@@ -143,8 +143,12 @@ func (k *Kube) jobObject(js jobSpec) map[string]any {
 		}},
 		"volumes": volumes,
 	}
-	if k.cfg.RuntimeClass != "" {
-		pod["runtimeClassName"] = k.cfg.RuntimeClass
+	rc := k.cfg.RuntimeClass
+	if js.role == checkRole && k.cfg.CheckRuntimeClass != "" {
+		rc = k.cfg.CheckRuntimeClass
+	}
+	if rc != "" {
+		pod["runtimeClassName"] = rc
 	}
 	return map[string]any{
 		"apiVersion": "batch/v1", "kind": "Job",

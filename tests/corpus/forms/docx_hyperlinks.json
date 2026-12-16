@@ -1,0 +1,14 @@
+{
+ "case": "docx_hyperlinks",
+ "name": "docx_hyperlinks.docx",
+ "checked": "text",
+ "segments": [
+  "https://www.example.com/a?b=1&c=2",
+  "官网",
+  "公司官网",
+  "内部跳转",
+  "示例链接",
+  "https://www.example.com/",
+  "链接"
+ ]
+}

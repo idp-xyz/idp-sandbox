@@ -1,0 +1,12 @@
+{
+ "case": "txt_notes",
+ "name": "txt_notes.txt",
+ "checked": "text",
+ "segments": [
+  "会议记录",
+  "时间：2026年12月16日",
+  "地点：三楼会议室",
+  "议题一：预算",
+  "议题二：排期"
+ ]
+}

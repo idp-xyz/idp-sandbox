@@ -1,0 +1,9 @@
+{
+ "case": "pdf_pages_labels",
+ "name": "pdf_pages_labels.pdf",
+ "checked": "text",
+ "segments": [
+  "Page one text",
+  "Page two text"
+ ]
+}

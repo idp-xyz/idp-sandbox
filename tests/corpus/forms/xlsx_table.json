@@ -1,0 +1,21 @@
+{
+ "case": "xlsx_table",
+ "name": "xlsx_table.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet1",
+  "表格",
+  "产品",
+  "销量",
+  "含税",
+  "苹果",
+  "香蕉",
+  "合计",
+  "元",
+  "Table1",
+  "Table1",
+  "产品",
+  "销量",
+  "含税"
+ ]
+}

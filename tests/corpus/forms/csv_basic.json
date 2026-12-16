@@ -1,0 +1,16 @@
+{
+ "case": "csv_basic",
+ "name": "csv_basic.csv",
+ "checked": "text",
+ "segments": [
+  "名称",
+  "数量",
+  "单价",
+  "苹果",
+  "10",
+  "3.5",
+  "香蕉",
+  "20",
+  "2.25"
+ ]
+}

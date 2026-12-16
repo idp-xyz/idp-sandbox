@@ -85,7 +85,7 @@ metadata:
 spec:
   podSelector:
     matchExpressions:
-      - {key: idp.sandbox/role, operator: In, values: [run, file]}
+      - {key: idp.sandbox/role, operator: In, values: [run, file, check]}
   policyTypes: [Ingress, Egress]
   ingress: []
   egress: []

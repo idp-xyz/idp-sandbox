@@ -1,0 +1,9 @@
+{
+ "case": "csv_semicolon_text",
+ "name": "csv_semicolon_text.csv",
+ "checked": "text",
+ "segments": [
+  "a;b",
+  "plain text; more text"
+ ]
+}

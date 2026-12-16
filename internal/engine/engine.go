@@ -321,6 +321,25 @@ func (e *Engine) Run(ctx context.Context, spec sandbox.RunSpec) (sandbox.RunResu
 		}
 		env = append(env, "HTTP_PROXY="+proxy, "HTTPS_PROXY="+proxy, "http_proxy="+proxy, "https_proxy="+proxy)
 	}
+	cfg := e.containerConfig(spec, network, env)
+	var q url.Values
+	if spec.Check { // named after its input volume, so that the reap finds what a failed delete left
+		q = url.Values{"name": {spec.Workspace + "-x"}}
+		spec.RawOutput = true
+	}
+	if err := e.json(ctx, http.MethodPost, "/containers/create", q, cfg, &created); err != nil {
+		if isStatus(err, 404) {
+			return sandbox.RunResult{}, fmt.Errorf("image %s or the workspace is missing: %w", spec.Image, err)
+		}
+		return sandbox.RunResult{}, err
+	}
+	defer e.remove(created.Id)
+	return e.execute(ctx, created.Id, spec)
+}
+
+// containerConfig is the container a run is made of: a read-only root, no capabilities, no new privileges, the unprivileged user, and the limits.
+func (e *Engine) containerConfig(spec sandbox.RunSpec, network string, env []string) map[string]any {
+	lim := spec.Limits
 	cfg := map[string]any{
 		"Image": spec.Image, "Cmd": spec.Cmd, "User": "65534:65534", "WorkingDir": "/work",
 		"Env":             env,
@@ -337,17 +356,18 @@ func (e *Engine) Run(ctx context.Context, spec sandbox.RunSpec) (sandbox.RunResu
 			"AutoRemove": false, "PublishAllPorts": false,
 		},
 	}
+	if spec.Check { // the extractor: its input only, read only; no /work; no log; at most 64 open files; no file may be written
+		h := cfg["HostConfig"].(map[string]any)
+		cfg["WorkingDir"] = "/tmp"
+		h["Mounts"] = []any{map[string]any{"Type": "volume", "Source": spec.Workspace, "Target": "/in", "ReadOnly": true, "VolumeOptions": map[string]any{"NoCopy": true}}}
+		h["Ulimits"] = []map[string]any{{"Name": "nofile", "Soft": int64(64), "Hard": int64(64)}, {"Name": "core", "Soft": int64(0), "Hard": int64(0)},
+			{"Name": "fsize", "Soft": int64(0), "Hard": int64(0)}}
+		h["LogConfig"] = map[string]any{"Type": "none"}
+	}
 	if e.Runtime != "" {
 		cfg["HostConfig"].(map[string]any)["Runtime"] = e.Runtime
 	}
-	if err := e.json(ctx, http.MethodPost, "/containers/create", nil, cfg, &created); err != nil {
-		if isStatus(err, 404) {
-			return sandbox.RunResult{}, fmt.Errorf("image %s or the workspace is missing: %w", spec.Image, err)
-		}
-		return sandbox.RunResult{}, err
-	}
-	defer e.remove(created.Id)
-	return e.execute(ctx, created.Id, spec)
+	return cfg
 }
 
 // execute starts the container and reads its log from the beginning (nothing is missed even if it exits
@@ -621,3 +641,71 @@ func (n *runNet) remove(e *Engine) {
 	_ = e.json(ctx, http.MethodPost, "/networks/"+n.id+"/disconnect", nil, map[string]any{"Container": e.EgressProxy, "Force": true}, nil)
 	_ = e.json(ctx, http.MethodDelete, "/networks/"+n.id, nil, nil, nil)
 }
+
+// checkPrefix names everything a check makes: the input volume, its anchor (-anchor) and the extractor's container (-x).
+const checkPrefix = "idp-sbx-chk-"
+
+// RunCheck runs the extractor on data (sandbox.CheckBackend): the input is written to a volume of its own, which is then mounted read only at /in of
+// a container that has no network, no log, and nothing of the sandbox's workspaces or of the held files (those are in the service's memory).
+func (e *Engine) RunCheck(ctx context.Context, spec sandbox.CheckSpec) (sandbox.RunResult, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return sandbox.RunResult{}, err
+	}
+	name := checkPrefix + hex.EncodeToString(b[:])
+	if err := e.CreateWorkspace(ctx, name, int64(len(spec.Data))+2<<20); err != nil {
+		return sandbox.RunResult{}, err
+	}
+	defer func() {
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		_ = e.DeleteWorkspace(dctx, name)
+	}()
+	file := "f." + spec.Ext
+	if err := e.WriteFile(ctx, name, file, spec.Data); err != nil {
+		return sandbox.RunResult{}, err
+	}
+	return e.Run(ctx, sandbox.RunSpec{Workspace: name, Image: spec.Image, Check: true, RawOutput: true, Timeout: spec.Timeout,
+		Cmd:    []string{"python", "-I", "-B", "/usr/local/bin/filecheck", spec.SHA256, "/in/" + file},
+		Limits: sandbox.Limits{MemoryBytes: spec.MemoryBytes, CPUs: 1, Pids: 16, Timeout: spec.Timeout, OutputBytes: 7<<20 + 1, WorkspaceBytes: e.WorkspaceBytes, TmpBytes: 8 << 20}})
+}
+
+// ReapChecks removes the extractors, the input volumes and the anchors older than olderThan that a failed delete left behind.
+func (e *Engine) ReapChecks(ctx context.Context, olderThan time.Duration) (int, error) {
+	filter, _ := json.Marshal(map[string][]string{"label": {LabelKey + "=" + e.Owner}})
+	var cs []struct {
+		Id      string
+		Names   []string
+		Created int64
+	}
+	if err := e.json(ctx, http.MethodGet, "/containers/json", url.Values{"all": {"1"}, "filters": {string(filter)}}, nil, &cs); err != nil {
+		return 0, err
+	}
+	n, cutoff := 0, time.Now().Add(-olderThan)
+	for _, c := range cs {
+		if len(c.Names) == 0 || !strings.HasPrefix(c.Names[0], "/"+checkPrefix) || time.Unix(c.Created, 0).After(cutoff) {
+			continue
+		}
+		e.remove(c.Id)
+		n++
+	}
+	var vs struct {
+		Volumes []struct{ Name, CreatedAt string }
+	}
+	if err := e.json(ctx, http.MethodGet, "/volumes", url.Values{"filters": {string(filter)}}, nil, &vs); err != nil {
+		return n, err
+	}
+	for _, v := range vs.Volumes {
+		at, err := time.Parse(time.RFC3339, v.CreatedAt)
+		if !strings.HasPrefix(v.Name, checkPrefix) || err != nil || at.After(cutoff) {
+			continue
+		}
+		if err := e.DeleteWorkspace(ctx, v.Name); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
+
+var _ sandbox.CheckBackend = (*Engine)(nil)

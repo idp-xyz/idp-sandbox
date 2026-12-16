@@ -1,0 +1,13 @@
+{
+ "case": "xlsx_inline_rich",
+ "name": "xlsx_inline_rich.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet1",
+  "多种类型",
+  "普通",
+  "元",
+  "行内字符串",
+  "富文本"
+ ]
+}

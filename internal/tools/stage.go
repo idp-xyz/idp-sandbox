@@ -37,9 +37,9 @@ type StagedDelivery struct {
 	SHA256    string       `json:"sha256"`
 	Name      string       `json:"name"`
 	Size      int          `json:"size"`
-	MediaType string       `json:"mediaType"`
+	MediaType string       `json:"mediaType,omitempty"`
 	Verdict   string       `json:"verdict"`
-	Detail    string       `json:"detail"`
+	Detail    string       `json:"detail,omitempty"`
 	Forms     *StagedForms `json:"forms,omitempty"`
 	Checked   string       `json:"checked,omitempty"`
 }

@@ -1,5 +1,5 @@
 # Bounds on the runs namespace, whatever the service (or a bug in it) asks for. Sized for the defaults:
-# 8 concurrent runs of 1 CPU / 256 MiB, up to 64 workspaces of 64 MiB.
+# 8 concurrent runs of 1 CPU / 256 MiB, up to 64 workspaces of 64 MiB; the ConfigMaps hold the pieces of a transferred file (1 MB each) and of the two files the extractor checks at once.
 apiVersion: v1
 kind: ResourceQuota
 metadata:
@@ -9,7 +9,7 @@ spec:
   hard:
     pods: "24"
     count/jobs.batch: "48"
-    configmaps: "48"
+    configmaps: "128"
     persistentvolumeclaims: "96"
     requests.storage: 8Gi
     requests.cpu: "12"

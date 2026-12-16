@@ -1,0 +1,15 @@
+{
+ "case": "xlsx_comments_vml",
+ "name": "xlsx_comments_vml.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet1",
+  "批注",
+  "张三",
+  "张三:请核对此处。",
+  "批注文字",
+  "第二行",
+  "带批注的单元格",
+  "元"
+ ]
+}

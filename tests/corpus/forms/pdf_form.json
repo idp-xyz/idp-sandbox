@@ -1,0 +1,12 @@
+{
+ "case": "pdf_form",
+ "name": "pdf_form.pdf",
+ "checked": "text",
+ "segments": [
+  "Form",
+  "name",
+  "Zhang",
+  "name",
+  "Form with a text field"
+ ]
+}

@@ -487,9 +487,10 @@ func TestChecksAreBoundedPerMemberAndInAll(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	over := make(chan error, 1)
+	begun := time.Now()
 	go check("acme/g", over)
-	if err := <-over; !errors.Is(err, ErrCapacity) {
-		t.Fatalf("a check past the queue: %v", err)
+	if err := <-over; !errors.Is(err, ErrCapacity) || time.Since(begun) > 100*time.Millisecond {
+		t.Fatalf("a check past the queue is refused at once, not after the wait: %v after %v", err, time.Since(begun))
 	}
 	// the queued ones give up after their wait
 	var gaveUp int

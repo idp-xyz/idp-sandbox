@@ -1,0 +1,18 @@
+{
+ "case": "xlsx_validation_cf",
+ "name": "xlsx_validation_cf.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet1",
+  "校验",
+  "进行中",
+  "元",
+  "无",
+  "无",
+  "错误",
+  "请选择列表中的值",
+  "提示",
+  "选择状态",
+  "进行中,已完成,暂停"
+ ]
+}

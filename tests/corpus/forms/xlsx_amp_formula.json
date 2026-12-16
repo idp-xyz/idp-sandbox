@@ -1,0 +1,18 @@
+{
+ "case": "xlsx_amp_formula",
+ "name": "xlsx_amp_formula.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet1",
+  "拼接公式",
+  "项目一",
+  "项目二",
+  "元",
+  "合计：",
+  "合计：350",
+  "第",
+  "行 | 备注:",
+  "#,##0",
+  "第4行 | 备注:350"
+ ]
+}

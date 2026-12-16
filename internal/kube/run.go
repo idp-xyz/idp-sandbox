@@ -116,7 +116,9 @@ func (k *Kube) execute(ctx context.Context, js jobSpec, timeout time.Duration) (
 		return sandbox.RunResult{}, sandbox.ErrFileTooLarge
 	}
 	base := jobBase(js.workspace)
-	if js.noWorkspace {
+	if js.role == checkRole {
+		base = "idp-sbx-chk"
+	} else if js.noWorkspace {
 		base = "idp-sbx-probe"
 	} else if err := k.workspaceExists(ctx, js.workspace); err != nil {
 		return sandbox.RunResult{}, err
@@ -124,7 +126,11 @@ func (k *Kube) execute(ctx context.Context, js jobSpec, timeout time.Duration) (
 	started := time.Now()
 	js.jobName = base + "-" + js.role[:1] + "-" + randHex(4)
 	js.marker = randHex(8)
-	js.cmd = wrap(js.marker, js.limits.OutputBytes, js.input != nil, stderrFile, js.userCmd)
+	if js.role == checkRole {
+		js.cmd = wrapCheck(js.marker, js.limits.OutputBytes, js.userCmd)
+	} else {
+		js.cmd = wrap(js.marker, js.limits.OutputBytes, js.input != nil, stderrFile, js.userCmd)
+	}
 	js.deadline = int64((timeout + k.cfg.Grace).Seconds() + 0.999)
 	hasCM := js.input != nil
 	defer k.cleanup(js.jobName, hasCM, len(js.chunks))

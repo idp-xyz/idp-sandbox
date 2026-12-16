@@ -1,0 +1,9 @@
+{
+ "case": "pdf_matplotlib",
+ "name": "pdf_matplotlib.pdf",
+ "checked": "partial",
+ "segments": [
+  "Matplotlib v3.9.0, https://matplotlib.org",
+  "Matplotlib pdf backend v3.9.0"
+ ]
+}

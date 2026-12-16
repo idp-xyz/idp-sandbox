@@ -297,3 +297,93 @@ HOST 只把最终名字写进 schema 里带标记的属性，不再靠属性名�
 |---|---|---|
 | `document_export` 的名字标记 | 去掉 | TestExportSchemaAndAnnotations、TestExportOffMeansTheCatalogIsUnchanged |
 | `sandbox_export_file` 的名字标记 | 去掉 | TestFilesComeInAndGoOutByteForByte、TestExportOffMeansTheCatalogIsUnchanged |
+
+## 第 2 批：交付的文件先暂存、检查，再提交（D44–D50；决策人委托维护方决定；依据 `docs/adr/delivered-files-design-v2.md`，idp-host D268–D278 配套）
+
+**D44 两段交付。** `IDP_SANDBOX_STAGED_DELIVERY=1`（默认关；`IDP_SANDBOX_OWNER=ingest` 时拒绝启动）。开着时 `sandbox_export_file` 与 `document_export` 只暂存：字节先在 Go 里做结构检查（`files.CheckDelivery`），再在新的抽取器容器里检查，通过才存进服务的内存（保管区，从不挂载）；答复在 `structuredContent.stagedDelivery`。交付只在 `sandbox_delivery_commit` 里发生，它是唯一拿写票据的工具，交付的是保管的字节，不是工作区里的文件。`sandbox_delivery_discard` 幂等。关着时目录与行为逐字节不变（`TestStagedDeliveryOffKeepsTheCatalogueAsItWas`），导入用的 `files.Check` 不变（`TestImportIsNotHeldToTheDeliveryRules`）。
+
+**D45 暂存仓与状态机**（`internal/sandbox/stage.go`）：暂存号 128 位随机；绑定所有者（tenant/subject）与 client、名字、摘要；提交时重算摘要；名字或摘要不同则作废（`stage_mismatch`）；票据不是同一所有者的写票据则 `no_delivery` 且暂存留下；提交中再来一次 `busy`；成功后留墓碑到 TTL，重复提交返回同一结果不再 Put；Workspace 拒绝作废并带原来的 code，没回答作废并报 `delivery_unknown`、不重试。TTL 5 分钟；每成员 2 个、全局 8 个；已满时只挤超过 60 秒（HOST 检查预算）的暂存，最老的先挤（成员自己的上限只挤同一 client 的；全局上限我选了可挤任何超过 60 秒的暂存，v2 没说清）；每成员同时 1 个检查，全局 2 个，排队 4 个最多等 5 秒；导出每成员每分钟 6 次（`document_export` 由渲染记一次，不重复记）。沙箱自己拒的暂存当场丢掉，答复里的暂存号无法提交。`ReapStages` 每 30 秒清到期的暂存与墓碑，并让后端删掉超过两倍超时（40 秒）的抽取器残留。**单实例**按决定 3 做成静态检查：服务不读自己的 Deployment；`tests/deploy` 与平台 `tools/k8s_check.py` 查 `replicas: 1`、`Recreate`，RUNBOOK 写明。
+
+**D46 抽取器隔离**（镜像 `idp-sandbox-filecheck`，`deploy/filecheck/`）。Docker：每次新容器；新的有标签的卷写入输入后以只读挂到 `/in`，没有 `/work`；无网络、只读根、去掉全部能力、`no-new-privileges`、用户 65534、`IpcMode private`、512 MiB 不带交换、1 CPU、16 个进程、`nofile` 64、`fsize` 0、`/tmp` 8 MiB `noexec`、`LogConfig: none`、20 秒；输出从附着流读；配了 `IDP_SANDBOX_RUNTIME` 就用 gVisor。Kubernetes：Job，`IDP_SANDBOX_CHECK_RUNTIME_CLASS`（默认同运行）；角色标签 `check`（NetworkPolicy 与测试已加入）；输入是分块 ConfigMap，只读挂 `/in`，由抽取器自己拼起来并算摘要；wrapper 先设 `ulimit -c 0 -n 64 -f 0`（失败就退出），stderr 走管道读进内存，不写 `/tmp/idp-stderr`；读完输出，Job、Pod 与 ConfigMap 马上删；ConfigMap 配额 48 升到 128。抽取器的输出严格解析（未知字段、不合法 UTF-8、多个值、不在表里的判定、`ok` 以外带文字都是 `check_failed`），回显的输入摘要必须等于保管的摘要（`input_hash`）；超过 7 MiB 是 `too_large`；超时、内存不够（含 Python 的退出码 3）、崩溃分别是 `check_timeout`、`check_oom`、`check_failed`，永远不是 ok。`detail` 只能是封闭词表里的词（`files.GoDetails` ∪ `internal/filecheck/details_py.txt`），其他一律 `other`。
+
+**D47 B1（默认拒绝，两道取并）。** Go（`internal/files/deliver.go`）：类型白名单与按内容嗅探、CFB 头（加密的 OOXML）、zip 布局（首个头在 0、EOCD 在末尾无注释、条目首尾相接无空隙与重叠、本地名等于中央名、不分大小写的重名、加密位、只用 store 与 deflate、符号链接、`..`、绝对路径、反斜杠、zip64）、实际读出的字节（部件 64 MiB、合计 256 MiB、比例 200、条目 10000、CRC）、XML（DOCTYPE/ENTITY、处理指令、编码、深度 256；VML 只做文字扫描）、内容类型与主部件类型（宏、模板、放映、xlsb）、宏部件、OLE/ActiveX/内嵌（只放行图表的内嵌 xlsx，递归查一次）、加载项与数据源、关系（外部只放 http、https、mailto 的超链接；绝对 URI/UNC 即使没标外部也拒）、非 XML 部件的字节嗅探（只收 PNG、JPEG、printerSettings ≤ 64 KiB、内嵌字体）、PDF（头、`%%EOF` 之后只有换行、一个修订、`/Encrypt`、按 Annex F 四条判线性化）、文本（UTF-8，UTF-16、NUL、C0/C1 拒）、PNG 与 JPEG（结构、像素 ≤ 4000 万、APNG 拒、**在算摘要之前去掉元数据**，再处理一次得同样的字节）。Python（`deploy/filecheck/filecheck`）：zip 限额、expat、O1 的定义名、O2 的元素、SVG 白名单与 PNG 回退、O6 具名 URL 属性、DOCX 域白名单、XLSX 函数白名单与外部引用、PPTX 超链接、PDF（strict、警告即拒、动作白名单、签名、XFA、限额）、CSV、Markdown。
+
+**D48 B2 `full` 形式。** 见设计 §4：只取文字类值与带文字的属性，解码 `_xHHHH_`、实体、`w:sym`；U+001E 硬边界；4 MiB 上限；整个 `stagedDelivery` 按 `json.Marshal`（转义 `<>&` 与控制字符）≤ 6 MiB，超了 `too_large`、不保存（`TestEncodedFormsAreBounded`）。
+
+**D49 接口（与 idp-host 1.18.0 的严格解析逐项核对过；与我最初的选择不同的地方是 `detail` 与 `mediaType` 为空时省略）。**
+`stagedDelivery = {stage, sha256, name, size, mediaType, verdict, detail?, forms?: {full}, checked?}`：`stage` 总是 32 位十六进制（被拒的也有，但不可提交）；`detail` 只在拒绝时出现；`forms` 与 `checked` 只在 `ok` 时出现，图片没有 `forms`；`mediaType` 是扩展名的类型。被拒的内容是**非错误**的结果，文字 `the file was not accepted: <verdict>`；暂存成功的文字 `staged N bytes for checking`。暂存工具的 `target` 必须是字面量 `output`；像票据的值（两个点或超过 64 字符）回 `needs_staged_host`，其他回 `invalid_input`。提交工具的属性正好是 `stage`（`format: idp-delivery-commit`，32 位十六进制）、`sha256`（64 位十六进制）、`name`（不加格式标记，免得 HOST 当成名字属性）、`target`（`idp-delivery`），`additionalProperties: false`；成功回 `deliveredFile`，失败是带 `errorCode` 的 `isError`：`stage_gone`、`stage_mismatch`、`no_delivery`、`busy`、`capacity`、`rate_limited`、`too_large`、`delivery_unknown`（其余 `invalid_input`、`delivery_failed`，HOST 当 `commit_failed`）。丢弃工具只有 `stage`（`idp-delivery-discard`），永远成功。**语料库的 `full` 形式**写在 `tests/corpus/forms/corpus_forms.json`，形状 `{"forms":[{"name","full"}]}`，交给 HOST 的误拒测试用。
+
+**D50 误拒语料库。** `tests/corpus/gen.py` 在测试时用文字骨架打包（仓库里没有二进制文件；officecli 与 md2pdf 的真文件另有可选测试，办公镜像在才跑）。66 个文件：docx 12、xlsx 11、pptx 7、pdf 9、md 6、txt 5、csv 6、png 5、jpg 5；含目录、`people.xml`、`creationId`、`&` 公式、HYPERLINK、`&A &F &K`、DATE 域、matplotlib 式 PDF（手工骨架，主机上没有 matplotlib/python-docx/openpyxl/python-pptx）、有 PNG 回退的 SVG、敏感度标签、WPS 部件、数字表 PDF、旧式 VML 批注。全部 B1 `ok`，`full` 都产出，按段套 HOST 的近似检查（邮箱、手机、Luhn 卡号、`\d{17}[\dXx]`）**误拒 0**；把各段用空格连起来则 `docx_card_like_table` 与 `pdf_number_table` 误中，说明硬边界不可少。
+
+### 测试：先写、先红
+- Go 结构检查：`internal/files/deliver_test.go` 先对放行一切的桩跑，97 个失败项（`red-files.txt`），再实现到全绿。暂存仓：对返回 `ErrInvalid` 的桩 17 个测试红；工具层：6 个红加一个 panic；Docker 后端：3 个红；Kubernetes 后端：4 个红。（`TestStagedDeliveryOffKeepsTheCatalogueAsItWas` 与驱动测试 `driver_test.go` 一开始就绿：前者钉住没改的行为，后者在驱动之后写；它们的价值由下面的移除行证明。）
+- Python 侧（`internal/filecheck`）：对"总是 ok、`full` 为空"的桩 31 个顶层测试红，实现后全绿。
+- 红的版本留在 `/tmp/claude-1000/s/435859148728/scratchpad/` 下的 `red-*.txt` 与 `fc/red_stub_run.txt`。
+
+### 移除行（每行：拿掉控制，测试变红，再恢复）
+| 控制 | 变红的测试 |
+|---|---|
+| 提交绑定摘要与名字 | `TestACommitWithAnotherHashOrNameIsRefusedAndVoids`、`TestADoubleCommitDeliversOnce` |
+| 提交时重算摘要 | `TestTheCommittedBytesAreTheStagedBytes` |
+| 所有者与 client 绑定 | `TestAStageOfAnotherOwnerOrClientIsGone` |
+| 墓碑 | `TestADoubleCommitDeliversOnce`、`TestACommitAfterDiscardOrEvictionIsGone` |
+| 只挤超过 60 秒的 | `TestAStageYoungerThanTheCheckBudgetIsNeverEvicted` |
+| 每成员暂存上限 | `TestStageLimitsAndTtl`、`TestAStageYoungerThanTheCheckBudgetIsNeverEvicted` |
+| TTL | `TestTheGlobalStageLimitAndTheTtl` |
+| 每成员 1 个检查 | `TestChecksAreBoundedPerMemberAndInAll`（挂起） |
+| 短队列 | 同上（要求"立即拒绝"而不是等到超时） |
+| 每分钟 6 次 | `TestExportsAreRatedPerMember` |
+| 提交中再提交 = busy | `TestACommitDuringACommitIsBusyAndAWorkspaceFailureVoids` |
+| 提交里查所有者的写票据 | `TestACommitWithoutTheOwnersWriteTicketKeepsTheStage` |
+| Workspace 失败作废 | 同 busy 行 |
+| 沙箱先做 Go 结构检查 | `TestAStageTheCheckRefusesIsDroppedAtOnce` |
+| ingest 实例不开 | `TestStagedDeliveryIsOffByDefaultAndNeverOnTheIngestInstance` |
+| 抽取器残留的周期清理 | `TestReapRemovesLeftoverCheckContainers`（sandbox、engine、kube 各一） |
+| 输入摘要回显 | `TestAMismatchedInputHashIsRefused` |
+| 严格解析抽取器输出；4 MiB 上限 | `TestTheExtractorsOutputIsReadStrictly` |
+| Go 与 Py 取并（忽略 Go 的拒绝） | `TestAnExtractorThatSaysOkCannotOverrideTheStructuralCheck` |
+| `detail` 封闭词表 | `TestRefusalDetailIsFromTheClosedList` |
+| 票据形状的 `target` 拒绝 | `TestAStageToolRefusesATicketAsTarget`（两个工具） |
+| 编码后 ≤ 6 MiB | `TestEncodedFormsAreBounded`（tools） |
+| 开关关着时目录不变 | `TestStagedDeliveryOffKeepsTheCatalogueAsItWas`（以及全部既有目录测试） |
+| `stage_gone` 码 | `TestCommitCodes`、`TestAStageOfAnotherMemberIsGone` 等 |
+| 日志 `none`、只读输入、无 /work | `TestCheckContainersKeepNoLog`、`TestTheExtractorHasNoNetworkNoHoldAndAReadOnlyInputForReal`（真 Docker） |
+| Z2 每一条（首尾相接、本地名、重名、加密位、方法、符号链接、`..`、绝对、反斜杠） | `TestZipAnomaliesAreRefused` 的对应子测试 |
+| Z3 CRC、比例、部件与合计上限、条目数 | `TestZipBombsAreRefusedWithinTheLimits`、`TestZipAnomaliesAreRefused/a_wrong_CRC` |
+| Z5 DOCTYPE、处理指令、编码、深度 | `TestXmlHazardsAreRefusedByTheStructuralCheck` |
+| CFB 头、主部件类型、宏部件各条、内嵌、关系类型、外部关系各条、媒体嗅探、未知部件、printerSettings、mailMerge、DataMashup、webextensions、queryTables | `TestEncryptedFilesAreRefused`、`TestRenamedAndMacroEnabledPackagesAreRefused`、`TestPartsAndRelationshipsThatCallOutAreRefused`、`TestOoxmlMediaIsSniffed` |
+| T2 C0/C1、UTF-8 | `TestUtf16TextIsRefused` |
+| PNG：CRC、APNG、像素、元数据去掉；JPEG：元数据去掉、EOI 之后、像素 | `TestPngMetadataIsStrippedAndAnythingOddIsRefused`、`TestJpegMetadataIsStrippedAndAnythingOddIsRefused`、`TestPolyglotsAreRefused` |
+| PDF：`%%EOF` 之后、`/Encrypt`、一个修订、线性化的 /L、两段与两个 EOF、不相交 | `TestPolyglotsAreRefused`、`TestEncryptedFilesAreRefused`、`TestAnIncrementalUpdateIsRefusedAndARealLinearizedFileIsNot` |
+| Python 侧各条 | 见 `internal/filecheck` 的移除行报告（约 50 项，每项一个测试变红；函数拒绝名单、`/Encrypt` 原始扫描各有另一层，单独拿掉仍绿，两层都拿掉才红） |
+
+两层互相覆盖，单独拿掉一条仍绿的 Go 规则（"两道保险"）：EOCD 注释（目录位置检查也拒）、最后一个条目与目录之间的字节（`zip.gap`）、zip 声明的大小（CRC 与上限也拒）、vbaProject 与宏内容类型（未知部件拒）、EMF（未知部件拒）、UTF-16 BOM 与 NUL（UTF-8 检查拒）、IEND 之后的数据（块布局拒）、线性化的 `/Prev` 与最后的 startxref（链式走 xref 时拒）。
+
+### 剩余风险的钉子（R1–R7，`internal/filecheck`，断言"照常交付"）
+`TestResidualAWordCompletedByHidingItsMiddleIsDelivered`、`TestResidualDisplayBuiltTextIsDelivered`、`TestResidualLayoutBuiltTextIsDelivered`、`TestResidualGlyphAndAppearanceTextIsDelivered`、`TestResidualBidiInContentIsDelivered`、`TestResidualAlternateReadingsAndLookalikesAreDelivered`、`TestResidualNumericCellsAreNotRedacted`。行为一变钉子就红，同时要改下表。
+
+| 剩余风险 | 为什么留 |
+|---|---|
+| 有意隐藏（颜色、字号、透明、裁剪、隐藏属性、把词的中间藏起来） | B2 只防无意泄漏 |
+| 显示时拼字（公式、数字格式、域 QUOTE/SYMBOL/IF、大写属性） | 同上 |
+| 版面拼字（PDF Td 乱序、PPTX 并排的形状；PDF 行内大间隙当列，实现是按两个以上空格切布局文字，是"大于一个字号"的近似） | 没有排版引擎 |
+| 字形与看不见的绘制（ToUnicode、Type3、内嵌字体、外观流） | 要渲染 |
+| 内容里的双向控制、形近字、UTF-16 读法、base64 | 同有意隐藏 |
+| 没取的数据：数字类型的值、id、坐标、docVars、域指令、PDF 二进制串 | 防误拒 |
+| 图里的字、EXIF 方向丢失 | 要文字识别；不改像素 |
+| 提交后 HOST 在记录前崩溃 | 不做两阶段提交；Workspace 的 D41 记录可对账 |
+| Kubernetes：ConfigMap 进 etcd 的历史；节点上短暂存在的 Pod 日志 | 平台机制：读完即删、命名空间不进日志采集、etcd 压缩与加密 |
+| 升级之前交付的文件没检查过 | 不追溯 |
+
+### 没测的
+Kubernetes 上真实的 ConfigMap 分块挂载、gVisor RuntimeClass 与 `ulimit` 在节点上的表现（只在假 API 与真 shell 上测过，kind 由平台的完整运行覆盖）；`LogConfig: none` 只在本机 Docker 上用 `docker logs` 验证；2000 页的 PDF 在 20 秒内是否够没有实测；PDF 256 MiB 合计解压预算没有测试；图表内嵌 xlsx 在 Python 侧的递归没有专门的测试（Go 侧有）；matplotlib、python-docx、openpyxl、python-pptx 这台机器上没有，语料库用骨架代替。
+
+### v2 里不对或没说清的地方
+1. 线性化文件的第一段 xref 会让 pypdf strict 报 "Xref table not zero-indexed"；放行这一条警告，且只在 Annex F 四条都成立之后。
+2. XMP 包是处理指令（`<?xpacket?>`），解析前先去掉，否则"处理指令拒绝"会误拒带 XMP 的 PDF。
+3. 真实的 Excel/openpyxl VML 往往不是良构 XML：VML 只做文字扫描，不严格解析。
+4. pypdf strict 不检查页树 `/Count`；抽取器自己数。
+5. "PDF 行内间隙大于一个字号"没法不渲染就量，用按空格切分近似。
+6. v2 §2.2 说被拒的是 `stage` 总有 32 位十六进制：HOST 的解析器只要求 `ok` 时有；我始终给，但它不可提交。
+7. 全局暂存上限已满时能挤谁，v2 只写了同一所有者；这里选了任何超过 60 秒的暂存。
+8. K17 的运行时检查按决定 3 改成静态检查；`tools/k8s_check.py` 里是否查沙箱的副本数是平台的事。

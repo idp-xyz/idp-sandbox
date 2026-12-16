@@ -1,0 +1,13 @@
+{
+ "case": "pdf_xmp",
+ "name": "pdf_xmp.pdf",
+ "checked": "text",
+ "segments": [
+  "Report",
+  "LaTeX with hyperref",
+  "pdfTeX-1.40.25",
+  "Report",
+  "LaTeX with hyperref",
+  "Document with XMP"
+ ]
+}

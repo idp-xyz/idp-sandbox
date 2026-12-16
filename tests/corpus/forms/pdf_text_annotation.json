@@ -1,0 +1,10 @@
+{
+ "case": "pdf_text_annotation",
+ "name": "pdf_text_annotation.pdf",
+ "checked": "text",
+ "segments": [
+  "Please check the figures.",
+  "Reviewer",
+  "A note is attached."
+ ]
+}

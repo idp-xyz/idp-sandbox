@@ -1,0 +1,29 @@
+{
+ "case": "pdf_number_table",
+ "name": "pdf_number_table.pdf",
+ "checked": "text",
+ "segments": [
+  "Number table",
+  "ReportLab PDF Library - www.reportlab.com",
+  "Quarter",
+  "A",
+  "B",
+  "C",
+  "Q1",
+  "4111",
+  "1111",
+  "1111",
+  "Q2",
+  "13800",
+  "13800",
+  "138",
+  "Q3",
+  "2260.50",
+  "1680.65",
+  "579.85",
+  "Q4",
+  "110105",
+  "19491231",
+  "002X"
+ ]
+}

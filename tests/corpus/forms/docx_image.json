@@ -1,0 +1,13 @@
+{
+ "case": "docx_image",
+ "name": "docx_image.docx",
+ "checked": "text",
+ "segments": [
+  "图 2",
+  "折线图",
+  "chart.png",
+  "插图：",
+  "带图",
+  "Matplotlib version3.9.0, https://matplotlib.org/"
+ ]
+}

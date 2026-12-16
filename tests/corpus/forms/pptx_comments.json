@@ -1,0 +1,14 @@
+{
+ "case": "pptx_comments",
+ "name": "pptx_comments.pptx",
+ "checked": "text",
+ "segments": [
+  "评论",
+  "王五",
+  "这一页的图需要更新。",
+  "标题占位符 1",
+  "单击此处编辑母版标题样式",
+  "标题 1",
+  "带评论的幻灯片"
+ ]
+}

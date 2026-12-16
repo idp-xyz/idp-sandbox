@@ -90,7 +90,7 @@ func TestZipAnomaliesAreRefused(t *testing.T) {
 		"a duplicate name":                          zipOf(append(append([]zent{}, base...), zent{name: "WORD/document.xml", data: []byte("<a/>")}), zopt{}),
 		"the encryption bit":                        zipOf(append([]zent{func() zent { e := base[0]; e.flags = 1; return e }()}, base[1:]...), zopt{}),
 		"bzip2":                                     zipOf(append([]zent{func() zent { e := base[0]; e.method = 12; return e }()}, base[1:]...), zopt{}),
-		"a symbolic link":                           zipOf(append(append([]zent{}, base...), zent{name: "word/link", data: []byte("/etc/passwd"), attr: 0xA1FF << 16, creator: 3}), zopt{}),
+		"a symbolic link":                           zipOf(append(append([]zent{}, base...), zent{name: "word/link.xml", data: []byte("<a/>"), attr: 0xA1FF << 16, creator: 3}), zopt{}),
 		"a path that climbs":                        zipOf(append(append([]zent{}, base...), zent{name: "word/../../x.xml", data: []byte("<a/>")}), zopt{}),
 		"an absolute path":                          zipOf(append(append([]zent{}, base...), zent{name: "/word/x.xml", data: []byte("<a/>")}), zopt{}),
 		"a backslash":                               zipOf(append(append([]zent{}, base...), zent{name: "word\\x.xml", data: []byte("<a/>")}), zopt{}),

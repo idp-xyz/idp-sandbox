@@ -1,0 +1,12 @@
+{
+ "case": "pptx_creation_id",
+ "name": "pptx_creation_id.pptx",
+ "checked": "text",
+ "segments": [
+  "创建编号",
+  "标题占位符 1",
+  "单击此处编辑母版标题样式",
+  "标题 1",
+  "保存时带创建编号"
+ ]
+}

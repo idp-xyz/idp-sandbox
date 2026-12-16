@@ -205,18 +205,21 @@ func TestAStageDeliversNothingAndTheCommitDeliversTheStagedBytes(t *testing.T) {
 		t.Fatal("staging delivered")
 	}
 	if sd["verdict"] != "ok" || sd["name"] != "a.txt" || sd["sha256"] != sum(orig) || sd["size"] != float64(len(orig)) || sd["mediaType"] != "text/plain" || sd["checked"] != "text" ||
-		!regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(sd["stage"].(string)) || sd["detail"] != "" {
+		!regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(sd["stage"].(string)) {
 		t.Fatalf("%v", sd)
 	}
 	if forms, _ := sd["forms"].(map[string]any); forms["full"] != "line one\x1eline two" || len(forms) != 1 {
 		t.Fatalf("forms %v", sd["forms"])
 	}
-	for _, k := range []string{"stage", "sha256", "name", "size", "mediaType", "verdict", "detail", "forms", "checked"} {
+	for _, k := range []string{"stage", "sha256", "name", "size", "mediaType", "verdict", "forms", "checked"} {
 		if _, ok := sd[k]; !ok {
 			t.Errorf("stagedDelivery has no %s", k)
 		}
 	}
-	if len(sd) != 9 {
+	if _, ok := sd["detail"]; ok { // HOST's contract: a detail is 1 to 64 characters when it is there
+		t.Errorf("an empty detail is written: %v", sd)
+	}
+	if len(sd) != 8 {
 		t.Errorf("stagedDelivery has unexpected fields: %v", sd)
 	}
 	if textOf(res) != fmt.Sprintf("staged %d bytes for checking", len(orig)) {

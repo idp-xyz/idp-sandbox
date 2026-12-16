@@ -1,0 +1,13 @@
+{
+ "case": "pdf_outline_links",
+ "name": "pdf_outline_links.pdf",
+ "checked": "text",
+ "segments": [
+  "Links",
+  "ReportLab PDF Library",
+  "第一章",
+  "https://www.example.com/a?b=1",
+  "Chapter one",
+  "See the website."
+ ]
+}

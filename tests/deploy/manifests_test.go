@@ -336,8 +336,8 @@ func TestRunsNamespaceHasNoNetwork(t *testing.T) {
 		}
 		if exprs := list(sel, "matchExpressions"); len(exprs) == 1 {
 			e := exprs[0]
-			// the label the backend puts on every run and file pod
-			if str(e, "key") == kube.RoleLabel && str(e, "operator") == "In" && eq(strs(list(e, "values")), []string{"file", "run"}) && eq(types, []string{"Egress", "Ingress"}) {
+			// the label the backend puts on every run, file and check pod
+			if str(e, "key") == kube.RoleLabel && str(e, "operator") == "In" && eq(strs(list(e, "values")), []string{"check", "file", "run"}) && eq(types, []string{"Egress", "Ingress"}) {
 				runs = true
 			}
 		}
@@ -346,7 +346,7 @@ func TestRunsNamespaceHasNoNetwork(t *testing.T) {
 		t.Error("no default-deny (ingress and egress) in the runs namespace")
 	}
 	if !runs {
-		t.Errorf("no explicit deny-all for pods with %s in {run,file}", kube.RoleLabel)
+		t.Errorf("no explicit deny-all for pods with %s in {run,file,check}", kube.RoleLabel)
 	}
 }
 

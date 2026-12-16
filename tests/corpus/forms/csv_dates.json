@@ -1,0 +1,13 @@
+{
+ "case": "csv_dates",
+ "name": "csv_dates.csv",
+ "checked": "text",
+ "segments": [
+  "日期",
+  "事件",
+  "2026-12-16",
+  "发布",
+  "2026/12/17",
+  "复盘"
+ ]
+}

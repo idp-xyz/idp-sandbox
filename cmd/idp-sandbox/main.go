@@ -41,6 +41,15 @@
 //	                           and publish the new tool before a member can use it
 //	IDP_SANDBOX_MAX_EXPORTS     export workspaces at the same time, a pool of their own (default 4)
 //	IDP_SANDBOX_EXPORTS_PER_MINUTE  exports one member may make in a minute (default 6)
+//	IDP_SANDBOX_STAGED_DELIVERY 1 turns on the two-stage delivery of files (ADR-0001 D44, delivered-files-design-v2.md): sandbox_export_file and
+//	                           document_export stage and check a file, and sandbox_delivery_commit and sandbox_delivery_discard (for the host only) deliver or
+//	                           drop it. Default off, and the catalog is then exactly what it was; never on the ingest instance (IDP_SANDBOX_OWNER=ingest).
+//	                           Needs IDP_SANDBOX_FILES_URL and IDP_SANDBOX_FILECHECK_IMAGE; on at once changes the catalog (the gateway has to re-discover and
+//	                           review). The service must run as one instance (deploy/kubernetes/sandbox.yaml: replicas 1, strategy Recreate): the stages are in memory
+//	IDP_SANDBOX_FILECHECK_IMAGE the extractor's image (deploy/filecheck/build.sh)
+//	IDP_SANDBOX_CHECK_RUNTIME_CLASS  Kubernetes: RuntimeClass of the extractor's pods (gVisor); default IDP_SANDBOX_RUNTIME_CLASS
+//	IDP_SANDBOX_MAX_STAGES      files held between the check and the commit, in all (default 8); IDP_SANDBOX_MAX_STAGES_PER_CALLER per member (default 2)
+//	IDP_SANDBOX_MAX_CHECKS      extractors at the same time (default 2; up to 4 more wait up to 5 seconds)
 package main
 
 import (
@@ -142,6 +151,15 @@ func main() {
 	cfg.DocumentExport = os.Getenv("IDP_SANDBOX_DOCUMENT_EXPORT") == "1"
 	cfg.MaxExports = int(envInt("IDP_SANDBOX_MAX_EXPORTS", int64(cfg.MaxExports)))
 	cfg.ExportsPerMinute = int(envInt("IDP_SANDBOX_EXPORTS_PER_MINUTE", int64(cfg.ExportsPerMinute)))
+	cfg.StagedDelivery = os.Getenv("IDP_SANDBOX_STAGED_DELIVERY") == "1"
+	cfg.FilecheckImage = os.Getenv("IDP_SANDBOX_FILECHECK_IMAGE")
+	cfg.MaxStages = int(envInt("IDP_SANDBOX_MAX_STAGES", int64(cfg.MaxStages)))
+	cfg.MaxStagesPerOwner = int(envInt("IDP_SANDBOX_MAX_STAGES_PER_CALLER", int64(cfg.MaxStagesPerOwner)))
+	cfg.MaxChecks = int(envInt("IDP_SANDBOX_MAX_CHECKS", int64(cfg.MaxChecks)))
+	if err := cfg.ValidateStaged(env("IDP_SANDBOX_OWNER", "default")); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	cfg.IdleTTL = time.Duration(envInt("IDP_SANDBOX_IDLE_MIN", int64(cfg.IdleTTL.Minutes()))) * time.Minute
 	cfg.MaxTransferBytes = envInt("IDP_SANDBOX_TRANSFER_MB", cfg.MaxTransferBytes>>20) << 20
 	if cfg.MaxTransferBytes > cfg.Limits.WorkspaceBytes {
@@ -276,6 +294,18 @@ func main() {
 		fc = files.NewClient(u, cfg.MaxTransferBytes)
 		log.Info("file transfers enabled", "endpoint", u, "maxMB", cfg.MaxTransferBytes>>20)
 	}
+	if cfg.StagedDelivery {
+		if fc == nil {
+			fmt.Fprintln(os.Stderr, "IDP_SANDBOX_STAGED_DELIVERY=1 needs IDP_SANDBOX_FILES_URL")
+			os.Exit(2)
+		}
+		if _, ok := be.(sandbox.CheckBackend); !ok {
+			fmt.Fprintln(os.Stderr, "IDP_SANDBOX_STAGED_DELIVERY=1: this backend cannot run the extractor")
+			os.Exit(2)
+		}
+		log.Info("staged delivery is on: files are checked in a container of their own before they are delivered", "image", cfg.FilecheckImage,
+			"maxStages", cfg.MaxStages, "maxChecks", cfg.MaxChecks, "singleInstance", "stages are in memory: run one instance only")
+	}
 	if cfg.DocumentExport && (fc == nil || cfg.Languages["office"].Image == "") {
 		fmt.Fprintln(os.Stderr, "IDP_SANDBOX_DOCUMENT_EXPORT=1 needs IDP_SANDBOX_FILES_URL and IDP_SANDBOX_OFFICE_IMAGE")
 		os.Exit(2)
@@ -320,6 +350,20 @@ func main() {
 	ops.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) { met.write(w, mgr.Count()) })
 	opsSrv := &http.Server{Addr: env("IDP_SANDBOX_METRICS", "127.0.0.1:9570"), Handler: ops, ReadHeaderTimeout: 10 * time.Second}
 
+	if cfg.StagedDelivery {
+		go func() { // stages and tombstones past their time, and the extractors a failed delete left behind
+			t := time.NewTicker(30 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					mgr.ReapStages(ctx)
+				}
+			}
+		}()
+	}
 	go func() {
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()

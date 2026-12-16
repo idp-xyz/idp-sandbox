@@ -34,6 +34,10 @@ type RunSpec struct {
 	Egress bool
 	// Tenant is the caller's tenant: the proxy applies that tenant's allow-list when the operator keeps one per tenant (D21).
 	Tenant string
+	// Check marks a run of the extractor (delivered-files-design-v2.md section 2.5): Workspace names a volume that holds the input, which is mounted
+	// read only at /in with no /work; the container keeps no log, has no network and at most 64 open files, and is allowed to write no file. Its
+	// output is read from the attach stream (RawOutput is implied).
+	Check bool
 }
 
 // RunResult is what a run left behind.

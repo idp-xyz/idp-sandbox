@@ -1,0 +1,10 @@
+{
+ "case": "docx_paraids",
+ "name": "docx_paraids.docx",
+ "checked": "text",
+ "segments": [
+  "带段落编号的段落。",
+  "第二段，编号只在属性里，不在文字里。",
+  "段落编号"
+ ]
+}

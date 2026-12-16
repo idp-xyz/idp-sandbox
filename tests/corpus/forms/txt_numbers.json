@@ -1,0 +1,10 @@
+{
+ "case": "txt_numbers",
+ "name": "txt_numbers.txt",
+ "checked": "text",
+ "segments": [
+  "订单 20261216-0001",
+  "金额 1,280.50",
+  "编号 4111 1111"
+ ]
+}

@@ -43,7 +43,10 @@ type Config struct {
 	Namespace    string
 	StorageClass string // optional storageClassName of the workspace PVCs
 	RuntimeClass string // optional runtimeClassName of run pods (gVisor, Kata)
-	Owner        string // label value that scopes the sweep; default "default"
+	// CheckRuntimeClass is the runtimeClassName of the extractor's pods (delivered-files-design-v2.md section 2.5), gVisor in production; it is
+	// RuntimeClass when empty.
+	CheckRuntimeClass string
+	Owner             string // label value that scopes the sweep; default "default"
 	// HelperImage runs the file operations (a shell image).
 	HelperImage string
 	// WorkspaceBytes is the usual size of a workspace (informational; CreateWorkspace receives the real one).
@@ -129,6 +132,9 @@ func New(cfg Config) (*Kube, error) {
 	}
 	if cfg.RuntimeClass != "" && !dnsLabel.MatchString(cfg.RuntimeClass) {
 		return nil, fmt.Errorf("invalid runtime class %q", cfg.RuntimeClass)
+	}
+	if cfg.CheckRuntimeClass != "" && !dnsLabel.MatchString(cfg.CheckRuntimeClass) {
+		return nil, fmt.Errorf("invalid runtime class %q", cfg.CheckRuntimeClass)
 	}
 	c, err := newClient(cfg.APIServer, cfg.Token, cfg.TokenFile, cfg.CAFile)
 	if err != nil {

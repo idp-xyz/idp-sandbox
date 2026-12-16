@@ -1,0 +1,11 @@
+{
+ "case": "md_links_refs",
+ "name": "md_links_refs.md",
+ "checked": "text",
+ "segments": [
+  "# 参考",
+  "见 [官网][site] 与 [文档][docs]。",
+  "[site]: https://www.example.com/",
+  "[docs]: https://docs.example.com/guide \"指南\""
+ ]
+}

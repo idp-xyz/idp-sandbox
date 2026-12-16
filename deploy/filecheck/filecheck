@@ -1,0 +1,1951 @@
+#!/usr/bin/env python3
+"""idp-sandbox-filecheck: the extractor of delivered files (platform delivered-files design v2, sections 3 and 4).
+
+    python -I -B /usr/local/bin/filecheck <expected-sha256-hex> /in/f.<ext>
+
+If /in/f.<ext> does not exist but /in holds c00000, c00001, ... (a chunked ConfigMap on Kubernetes) the chunks are put together.
+It hashes what it read, decides whether the file holds active content (B1, default-deny) and writes the text form (B2, `full`:
+segments joined by U+001E, which no consumer may join) as ONE JSON object on stdout. Nothing else goes to stdout; stderr never
+carries text of the file (only the name of an exception class).
+
+Test-only: IDP_FILECHECK_PYPDF_PATH puts a pypdf wheel or directory in front of sys.path (-I ignores PYTHONPATH). The image
+installs pypdf and never sets it.
+"""
+import sys
+import os
+
+_p = os.environ.get("IDP_FILECHECK_PYPDF_PATH")
+if _p:
+    sys.path.insert(0, _p)
+
+import io
+import re
+import csv
+import json
+import zlib
+import html
+import struct
+import hashlib
+import logging
+import warnings
+import zipfile
+import posixpath
+import xml.parsers.expat as expat
+from html.parser import HTMLParser
+
+sys.setrecursionlimit(5000)
+
+MAX_FULL = 4 << 20          # the text form (UTF-8)
+MAX_OUTPUT = 7 << 20        # what is written
+PART_MAX = 64 << 20         # Z3
+TOTAL_MAX = 256 << 20
+RATIO_MAX = 200
+ENTRIES_MAX = 10000
+DEPTH_MAX = 256
+ELEMENTS_MAX = 2_000_000    # elements kept in memory at the same time
+IMG_ONE = 1 << 20           # K37: one inflation, all of them
+IMG_ALL = 8 << 20
+PDF_PAGES = 2000
+PDF_OBJECTS = 200000
+PDF_STREAM = 32 << 20
+PDF_STREAMS = 256 << 20
+
+
+class Refuse(Exception):
+    def __init__(self, verdict, detail):
+        Exception.__init__(self, detail)
+        self.verdict, self.detail = verdict, detail
+
+
+def refuse(verdict, detail):
+    raise Refuse(verdict, detail)
+
+
+# ---------------------------------------------------------------- the form
+
+class Out:
+    def __init__(self):
+        self.segs = []
+        self.size = 0
+        self.partial = False
+
+    def seg(self, s):
+        if not s:
+            return
+        s = s.replace("\x1e", " ").strip(" \t\r\n")
+        if not s:
+            return
+        s = s.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+        self.size += len(s.encode("utf-8")) + 1
+        if self.size > MAX_FULL:
+            refuse("too_large", "text.size")
+        self.segs.append(s)
+
+    def full(self):
+        return "\x1e".join(self.segs)
+
+
+_XESC = re.compile(r"_x([0-9A-Fa-f]{4})_")
+
+
+def decode_x(s):
+    return _XESC.sub(lambda m: chr(int(m.group(1), 16)), s) if "_x" in s else s
+
+
+# ---------------------------------------------------------------- XML (Z5)
+
+SEP = "\x01"
+
+
+class El:
+    __slots__ = ("tag", "attrs", "kids", "text", "tail")
+
+    def __init__(self, tag, attrs):
+        self.tag, self.attrs, self.kids, self.text, self.tail = tag, attrs, [], "", ""
+
+
+def local(t):
+    return t.rsplit(SEP, 1)[-1]
+
+
+def nsof(t):
+    return t.rsplit(SEP, 1)[0] + SEP if SEP in t else ""
+
+
+def N(uri):
+    return uri + SEP
+
+
+W = N("http://schemas.openxmlformats.org/wordprocessingml/2006/main")
+W15 = N("http://schemas.microsoft.com/office/word/2012/wordml")
+A = N("http://schemas.openxmlformats.org/drawingml/2006/main")
+R = N("http://schemas.openxmlformats.org/officeDocument/2006/relationships")
+P = N("http://schemas.openxmlformats.org/presentationml/2006/main")
+SS = N("http://schemas.openxmlformats.org/spreadsheetml/2006/main")
+M = N("http://schemas.openxmlformats.org/officeDocument/2006/math")
+C = N("http://schemas.openxmlformats.org/drawingml/2006/chart")
+VML = N("urn:schemas-microsoft-com:vml")
+O = N("urn:schemas-microsoft-com:office:office")
+DC = N("http://purl.org/dc/elements/1.1/")
+CP = N("http://schemas.openxmlformats.org/package/2006/metadata/core-properties")
+EP = N("http://schemas.openxmlformats.org/officeDocument/2006/extended-properties")
+VT = N("http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes")
+CUST = N("http://schemas.openxmlformats.org/officeDocument/2006/custom-properties")
+SVG = N("http://www.w3.org/2000/svg")
+XLINK = N("http://www.w3.org/1999/xlink")
+PR = N("http://schemas.openxmlformats.org/package/2006/relationships")
+ASVG = N("http://schemas.microsoft.com/office/drawing/2016/SVG/main")
+
+
+class Budget:
+    def __init__(self):
+        self.live = 0
+
+
+def check_encoding(data):
+    if data[:4] in (b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00") or data[:4] in (b"\x00\x00\x00<", b"<\x00\x00\x00"):
+        refuse("unreadable", "xml.encoding")
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff") or data[:4] in (b"<\x00?\x00", b"\x00<\x00?"):
+        return
+    head = data[:300].lstrip(b"\xef\xbb\xbf")
+    m = re.match(rb"<\?xml[^>]*?encoding\s*=\s*[\"']([A-Za-z0-9._-]+)[\"']", head)
+    if m and m.group(1).lower() not in (b"utf-8", b"utf8", b"utf-16"):
+        refuse("unreadable", "xml.encoding")
+
+
+def parse_xml(data, budget=None, stream=None):
+    """A small tree of an XML part. DOCTYPE, ENTITY, processing instructions other than the declaration, other encodings than
+    UTF-8 and UTF-16, and more than 256 levels are refused; undeclared entities are a parse error. stream maps a tag to a function
+    called when such an element ends (the element is then not kept)."""
+    check_encoding(data)
+    budget = budget or Budget()
+    p = expat.ParserCreate(namespace_separator=SEP)
+    p.buffer_text = True
+    p.ordered_attributes = False
+    st = []
+    root = []
+
+    def start(name, attrs):
+        if len(st) >= DEPTH_MAX:
+            refuse("unreadable", "xml.depth")
+        budget.live += 1
+        if budget.live > ELEMENTS_MAX:
+            refuse("too_large", "xml.size")
+        e = El(name, attrs)
+        if st:
+            st[-1].kids.append(e)
+        else:
+            root.append(e)
+        st.append(e)
+
+    def end(name):
+        e = st.pop()
+        if stream and e.tag in stream and st:
+            st[-1].kids.pop()
+            budget.live -= 1
+            stream[e.tag](e)
+
+    def chars(d):
+        if not st:
+            return
+        t = st[-1]
+        if t.kids:
+            t.kids[-1].tail += d
+        else:
+            t.text += d
+
+    def doctype(*a):
+        refuse("unreadable", "xml.doctype")
+
+    def pi(*a):
+        refuse("unreadable", "xml.pi")
+
+    p.StartElementHandler = start
+    p.EndElementHandler = end
+    p.CharacterDataHandler = chars
+    p.StartDoctypeDeclHandler = doctype
+    p.EntityDeclHandler = doctype
+    p.ProcessingInstructionHandler = pi
+    p.ExternalEntityRefHandler = lambda *a: refuse("unreadable", "xml.doctype")
+    try:
+        p.Parse(data, True)
+    except expat.ExpatError:
+        refuse("unreadable", "xml.malformed")
+    if not root:
+        refuse("unreadable", "xml.malformed")
+    return root[0]
+
+
+def itertext_of(e, skip=()):
+    out = []
+
+    def rec(x):
+        if x.tag in skip:
+            return
+        out.append(x.text)
+        for k in x.kids:
+            rec(k)
+            out.append(k.tail)
+
+    rec(e)
+    return "".join(out)
+
+
+def descendants(e):
+    st = [e]
+    while st:
+        x = st.pop()
+        yield x
+        st.extend(reversed(x.kids))
+
+
+# ---------------------------------------------------------------- formulas (X1, X2)
+
+ALLOW = set("""
+ABS ACCRINT ACCRINTM ACOS ACOSH ADDRESS AND AREAS ASC ASIN ASINH ATAN ATAN2 ATANH AVEDEV AVERAGE AVERAGEA AVERAGEIF AVERAGEIFS
+BAHTTEXT BESSELI BESSELJ BESSELK BESSELY BETADIST BETAINV BIN2DEC BIN2HEX BIN2OCT BINOMDIST CEILING CELL CHAR CHIDIST CHIINV
+CHITEST CHOOSE CLEAN CODE COLUMN COLUMNS COMBIN COMPLEX CONCATENATE CONFIDENCE CONVERT CORREL COS COSH COUNT COUNTA COUNTBLANK
+COUNTIF COUNTIFS COUPDAYBS COUPDAYS COUPDAYSNC COUPNCD COUPNUM COUPPCD COVAR CRITBINOM CUMIPMT CUMPRINC DATE DATEDIF DATEVALUE
+DAVERAGE DAY DAYS360 DB DBCS DCOUNT DCOUNTA DDB DEC2BIN DEC2HEX DEC2OCT DEGREES DELTA DEVSQ DGET DISC DMAX DMIN DOLLAR DOLLARDE
+DOLLARFR DPRODUCT DSTDEV DSTDEVP DSUM DURATION DVAR DVARP EDATE EFFECT EOMONTH ERF ERFC ERROR.TYPE EUROCONVERT EVEN EXACT EXP
+EXPONDIST FACT FACTDOUBLE FALSE FDIST FIND FINDB FINV FISHER FISHERINV FIXED FLOOR FORECAST FREQUENCY FTEST FV FVSCHEDULE
+GAMMADIST GAMMAINV GAMMALN GCD GEOMEAN GESTEP GETPIVOTDATA GROWTH HARMEAN HEX2BIN HEX2DEC HEX2OCT HLOOKUP HOUR HYPGEOMDIST IF
+IFERROR IMABS IMAGINARY IMARGUMENT IMCONJUGATE IMCOS IMDIV IMEXP IMLN IMLOG10 IMLOG2 IMPOWER IMPRODUCT IMREAL IMSIN IMSQRT IMSUB
+IMSUM INDEX INDIRECT INFO INT INTERCEPT INTRATE IPMT IRR ISBLANK ISERR ISERROR ISEVEN ISLOGICAL ISNA ISNONTEXT ISNUMBER ISODD
+ISPMT ISREF ISTEXT JIS KURT LARGE LCM LEFT LEFTB LEN LENB LINEST LN LOG LOG10 LOGEST LOGINV LOGNORMDIST LOOKUP LOWER MATCH MAX
+MAXA MDETERM MDURATION MEDIAN MID MIDB MIN MINA MINUTE MINVERSE MIRR MMULT MOD MODE MONTH MROUND MULTINOMIAL N NA NEGBINOMDIST
+NETWORKDAYS NOMINAL NORMDIST NORMINV NORMSDIST NORMSINV NOT NOW NPER NPV OCT2BIN OCT2DEC OCT2HEX ODD ODDFPRICE ODDFYIELD
+ODDLPRICE ODDLYIELD OFFSET OR PEARSON PERCENTILE PERCENTRANK PERMUT PHONETIC PI PMT POISSON POWER PPMT PRICE PRICEDISC PRICEMAT
+PROB PRODUCT PROPER PV QUARTILE QUOTIENT RADIANS RAND RANDBETWEEN RANK RATE RECEIVED REPLACE REPLACEB REPT RIGHT RIGHTB ROMAN
+ROUND ROUNDDOWN ROUNDUP ROW ROWS RSQ SEARCH SEARCHB SECOND SERIESSUM SIGN SIN SINH SKEW SLN SLOPE SMALL SQRT SQRTPI STANDARDIZE
+STDEV STDEVA STDEVP STDEVPA STEYX SUBSTITUTE SUBTOTAL SUM SUMIF SUMIFS SUMPRODUCT SUMSQ SUMX2MY2 SUMX2PY2 SUMXMY2 SYD T TAN TANH
+TBILLEQ TBILLPRICE TBILLYIELD TDIST TEXT TIME TIMEVALUE TINV TODAY TRANSPOSE TREND TRIM TRIMMEAN TRUE TRUNC TTEST TYPE UPPER VALUE
+VAR VARA VARP VARPA VDB VLOOKUP WEEKDAY WEEKNUM WEIBULL WORKDAY XIRR XNPV YEAR YEARFRAC YIELD YIELDDISC YIELDMAT ZTEST
+ACOT ACOTH AGGREGATE ARABIC BASE BETA.DIST BETA.INV BINOM.DIST BINOM.DIST.RANGE BINOM.INV BITAND BITLSHIFT BITOR BITRSHIFT BITXOR
+CEILING.MATH CEILING.PRECISE CHISQ.DIST CHISQ.DIST.RT CHISQ.INV CHISQ.INV.RT CHISQ.TEST COMBINA CONCAT CONFIDENCE.NORM CONFIDENCE.T
+COT COTH COVARIANCE.P COVARIANCE.S CSC CSCH DAYS DECIMAL ERF.PRECISE ERFC.PRECISE EXPON.DIST F.DIST F.DIST.RT F.INV F.INV.RT F.TEST
+FLOOR.MATH FLOOR.PRECISE FORECAST.ETS FORECAST.ETS.CONFINT FORECAST.ETS.SEASONALITY FORECAST.ETS.STAT FORECAST.LINEAR FORMULATEXT
+GAMMA GAMMA.DIST GAMMA.INV GAMMALN.PRECISE GAUSS HYPGEOM.DIST IFNA IFS IMCOSH IMCOT IMCSC IMCSCH IMSEC IMSECH IMSINH IMTAN ISFORMULA
+ISOWEEKNUM ISO.CEILING LOGNORM.DIST LOGNORM.INV MAXIFS MINIFS MODE.MULT MODE.SNGL NEGBINOM.DIST NETWORKDAYS.INTL NORM.DIST NORM.INV
+NORM.S.DIST NORM.S.INV NUMBERVALUE PDURATION PERCENTILE.EXC PERCENTILE.INC PERCENTRANK.EXC PERCENTRANK.INC PERMUTATIONA PHI
+POISSON.DIST QUARTILE.EXC QUARTILE.INC RANK.AVG RANK.EQ RRI SEC SECH SHEET SHEETS SKEW.P STDEV.P STDEV.S SWITCH T.DIST T.DIST.2T
+T.DIST.RT T.INV T.INV.2T T.TEST TEXTJOIN UNICHAR UNICODE VAR.P VAR.S WEIBULL.DIST WORKDAY.INTL XOR Z.TEST ENCODEURL
+XLOOKUP XMATCH FILTER SORT SORTBY UNIQUE SEQUENCE RANDARRAY LET LAMBDA MAP REDUCE SCAN BYROW BYCOL MAKEARRAY VSTACK HSTACK TOCOL
+TOROW WRAPCOLS WRAPROWS TAKE DROP CHOOSECOLS CHOOSEROWS EXPAND TEXTBEFORE TEXTAFTER TEXTSPLIT VALUETOTEXT ARRAYTOTEXT ANCHORARRAY
+SINGLE GROUPBY PIVOTBY PERCENTOF TRIMRANGE REGEXTEST REGEXEXTRACT REGEXREPLACE HYPERLINK
+""".split())
+DENY = set("""WEBSERVICE FILTERXML IMAGE RTD CALL REGISTER REGISTER.ID STOCKHISTORY TRANSLATE DETECTLANGUAGE PY COPILOT SQL.REQUEST""".split())
+FUTURE_PREFIXES = ("_xlfn.", "_xlws.", "_xlpm.")
+AUTO_NAMES = ("auto_open", "auto_close", "auto_activate", "auto_deactivate")
+IDENT0 = re.compile(r"[A-Za-z_\\\u0080-\U0010ffff]")
+IDENT = re.compile(r"[A-Za-z0-9_.\\\u0080-\U0010ffff]*")
+
+
+def strip_prefix(name):
+    n = name
+    while True:
+        low = n.lower()
+        for p in FUTURE_PREFIXES:
+            if low.startswith(p):
+                n = n[len(p):]
+                break
+        else:
+            return n
+
+
+def top_args(s, i):
+    """the top-level arguments of the call whose '(' is at s[i]"""
+    depth, j, cur, args = 0, i, [], []
+    n = len(s)
+    while j < n:
+        c = s[j]
+        if c == '"':
+            k = j + 1
+            while k < n:
+                if s[k] == '"':
+                    if s[k + 1:k + 2] == '"':
+                        k += 2
+                        continue
+                    break
+                k += 1
+            cur.append(s[j:k + 1])
+            j = k + 1
+            continue
+        if c == "'":
+            k = j + 1
+            while k < n:
+                if s[k] == "'":
+                    if s[k + 1:k + 2] == "'":
+                        k += 2
+                        continue
+                    break
+                k += 1
+            cur.append(s[j:k + 1])
+            j = k + 1
+            continue
+        if c in "([{":
+            depth += 1
+            if depth > 1:
+                cur.append(c)
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                args.append("".join(cur))
+                return args
+            cur.append(c)
+        elif c == "," and depth == 1:
+            args.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        j += 1
+    return args
+
+
+class Formulas:
+    """X1 and X2 for every formula of a workbook; the workbook's defined names are known before the first formula is checked."""
+
+    def __init__(self, seg):
+        self.seg = seg
+        self.defined = set()
+        self.binders = set()
+
+    def check(self, f):
+        if not f:
+            return
+        s = f.strip()
+        if s.startswith("="):
+            s = s[1:]
+        n, i = len(s), 0
+        while i < n:
+            c = s[i]
+            if c == '"':
+                j, buf = i + 1, []
+                while True:
+                    if j >= n:
+                        refuse("unreadable", "xlsx.formula")
+                    if s[j] == '"':
+                        if s[j + 1:j + 2] == '"':
+                            buf.append('"')
+                            j += 2
+                            continue
+                        break
+                    buf.append(s[j])
+                    j += 1
+                self.seg("".join(buf))
+                i = j + 1
+            elif c == "'":
+                j, buf = i + 1, []
+                while True:
+                    if j >= n:
+                        refuse("unreadable", "xlsx.formula")
+                    if s[j] == "'":
+                        if s[j + 1:j + 2] == "'":
+                            buf.append("'")
+                            j += 2
+                            continue
+                        break
+                    buf.append(s[j])
+                    j += 1
+                name = "".join(buf)
+                if any(ch in name for ch in "[]\\/:") or name.startswith("//"):
+                    refuse("active_content", "xlsx.external.ref")
+                i = j + 1
+            elif c == "[":
+                j, depth = i, 0
+                while j < n:
+                    if s[j] == "'":
+                        j += 2
+                        continue
+                    if s[j] == "[":
+                        depth += 1
+                    elif s[j] == "]":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                content = s[i + 1:j]
+                prec_ident = i > 0 and (s[i - 1].isalnum() or s[i - 1] in "_.]\\" or ord(s[i - 1]) > 127)
+                self.bracket(content, prec_ident, s[j + 1:])
+                i = j + 1
+            elif c == "|":
+                refuse("active_content", "xlsx.dde")
+            elif c.isdigit():
+                j = i
+                while j < n and (s[j].isdigit() or s[j] == "."):
+                    j += 1
+                i = j
+            elif IDENT0.match(c):
+                m = IDENT.match(s, i + 1)
+                j = m.end()
+                name = s[i:j]
+                if j < n and s[j] == "(":
+                    self.call(name, s, j)
+                i = j
+            else:
+                i += 1
+
+    def bracket(self, content, prec_ident, rest):
+        if prec_ident or content[:1] in ("@", "#", "["):
+            return
+        if content.isdigit():
+            if int(content) >= 1:
+                refuse("active_content", "xlsx.external.ref")
+            return
+        if re.search(r"[\\/:]|\.xl\w{1,3}\b", content, re.I):
+            refuse("active_content", "xlsx.external.ref")
+        if re.match(r"[A-Za-z0-9_.$\u0080-\U0010ffff]+!", rest):
+            refuse("active_content", "xlsx.external.ref")
+
+    def call(self, name, s, j):
+        if name.lower().startswith("_xludf.") or "._xludf." in name.lower():
+            refuse("active_content", "xlsx.function.denied")
+        up = strip_prefix(name).upper()
+        if up in DENY or up.startswith("CUBE"):
+            refuse("active_content", "xlsx.function.denied")
+        if up in ("LAMBDA", "LET"):
+            args = top_args(s, j)
+            use = args[:-1] if up == "LAMBDA" else args[0:-1:2]
+            for a in use:
+                a = a.strip()
+                if a and IDENT0.match(a[0]) and IDENT.fullmatch(a[1:] if len(a) > 1 else ""):
+                    self.binders.add(strip_prefix(a).upper())
+            return
+        if up == "HYPERLINK":
+            args = top_args(s, j)
+            a = (args[0] if args else "").strip()
+            m = re.fullmatch(r'"((?:[^"]|"")*)"', a)
+            if not m or not re.match(r"(https?://|mailto:)", m.group(1), re.I):
+                refuse("active_content", "xlsx.function.hyperlink")
+            return
+        if up in ALLOW or up in self.binders or up in self.defined:
+            return
+        refuse("active_content", "xlsx.function.unknown")
+
+
+def format_literals(code):
+    """the literal text of a number format: "quoted", \\x, [$cur-loc] -> cur; nothing of 0 # ? . , E+ d m y h s @ General"""
+    out, i, n = [], 0, len(code)
+    while i < n:
+        c = code[i]
+        if c == '"':
+            j = code.find('"', i + 1)
+            j = n if j < 0 else j
+            out.append(code[i + 1:j])
+            i = j + 1
+        elif c == "\\":
+            out.append(code[i + 1:i + 2])
+            i += 2
+        elif c == "[":
+            j = code.find("]", i)
+            j = n - 1 if j < 0 else j
+            inner = code[i + 1:j]
+            if inner.startswith("$"):
+                out.append(inner[1:].split("-", 1)[0])
+            i = j + 1
+        elif c in "_*":
+            i += 2
+        elif c == ";":
+            out.append(" ")
+            i += 1
+        else:
+            i += 1
+    return "".join(out).strip()
+
+
+def header_sections(text):
+    """an xlsx header or footer: &L &C &R start the sections, the codes (&P &N &D &T &F &A &Z &G &B &I &U &E &S &X &Y, &"font", &12, &Kxxxxxx) go"""
+    secs = {"L": [], "C": [], "R": []}
+    cur = "C"
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c != "&":
+            secs[cur].append(c)
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            break
+        d = text[i]
+        if d == "&":
+            secs[cur].append("&")
+            i += 1
+        elif d in "LCR":
+            cur = d
+            i += 1
+        elif d == '"':
+            j = text.find('"', i + 1)
+            i = n if j < 0 else j + 1
+        elif d.isdigit():
+            while i < n and text[i].isdigit():
+                i += 1
+        elif d == "K":
+            i += 1
+            k = 0
+            while i < n and k < 6 and text[i] in "0123456789abcdefABCDEF":
+                i += 1
+                k += 1
+        elif d in "+-":
+            i += 1
+            while i < n and text[i].isdigit():
+                i += 1
+        else:
+            i += 1
+    return ["".join(v) for v in secs.values()]
+
+
+# ---------------------------------------------------------------- DOCX fields (D1)
+
+FIELD_ALLOW = set("""REF PAGEREF NOTEREF STYLEREF TOC TC TA TOA XE INDEX BIBLIOGRAPHY CITATION DOCPROPERTY DOCVARIABLE FILENAME FILESIZE AUTHOR
+TITLE SUBJECT KEYWORDS COMMENTS LASTSAVEDBY TEMPLATE INFO NUMCHARS NUMWORDS REVNUM EDITTIME USERNAME USERINITIALS USERADDRESS DATE
+TIME CREATEDATE SAVEDATE PRINTDATE PAGE NUMPAGES SECTION SECTIONPAGES SEQ LISTNUM AUTONUM AUTONUMLGL AUTONUMOUT QUOTE SYMBOL IF = EQ
+SET PRIVATE ADVANCE BIDIOUTLINE COMPARE AUTOTEXT AUTOTEXTLIST GOTOBUTTON BARCODE DISPLAYBARCODE MERGEFIELD MERGEREC MERGESEQ
+MERGEBARCODE NEXT NEXTIF SKIPIF ADDRESSBLOCK GREETINGLINE FORMTEXT FORMCHECKBOX FORMDROPDOWN HYPERLINK""".split())
+FIELD_DENY = {
+    "DDE": "docx.field.DDE", "DDEAUTO": "docx.field.DDEAUTO", "INCLUDE": "docx.field.INCLUDE", "INCLUDETEXT": "docx.field.INCLUDETEXT",
+    "INCLUDEPICTURE": "docx.field.INCLUDEPICTURE", "LINK": "docx.field.LINK", "IMPORT": "docx.field.IMPORT",
+    "DATABASE": "docx.field.DATABASE", "EMBED": "docx.field.EMBED", "MACROBUTTON": "docx.field.MACROBUTTON",
+    "PRINT": "docx.field.PRINT", "ADDIN": "docx.field.ADDIN", "RD": "docx.field.RD", "ASK": "docx.field.ASK", "FILLIN": "docx.field.FILLIN",
+}
+_FNAME = re.compile(r"(=|[A-Za-z][A-Za-z0-9_]*)")
+
+
+def check_field(instr, seg):
+    s = instr.strip()
+    if not s:
+        return
+    m = _FNAME.match(s)
+    if not m:
+        refuse("active_content", "docx.field.other")
+    name = m.group(1).upper()
+    if name not in FIELD_ALLOW:
+        refuse("active_content", FIELD_DENY.get(name, "docx.field.other"))
+    if name != "HYPERLINK":
+        return
+    rest = s[m.end():]
+    address, has_l = None, False
+    for t in re.finditer(r'\\([A-Za-z])(?:\s*"([^"]*)"|\s+(\S+))?|"([^"]*)"|(\S+)', rest):
+        if t.group(1):
+            if t.group(1).lower() == "l":
+                has_l = True
+            if t.group(1).lower() not in ("l", "o", "t"):
+                # \m and \n take no argument: what was caught as one is the next token
+                tail = t.group(2) if t.group(2) is not None else t.group(3)
+                if tail is not None and address is None:
+                    address = tail
+            continue
+        tok = t.group(4) if t.group(4) is not None else t.group(5)
+        if address is None:
+            address = tok
+    if address:
+        if not re.match(r"(https?://|mailto:)", address, re.I):
+            refuse("active_content", "docx.field.HYPERLINK")
+        seg(address)
+    elif not has_l:
+        refuse("active_content", "docx.field.HYPERLINK")
+
+
+def scan_fields(root, seg):
+    """the fields of a part in document order: instrText and delInstrText are joined across runs; a nested field is checked by itself"""
+    stack = []  # [pieces, finished]
+    for e in descendants(root):
+        t = e.tag
+        if t == W + "fldChar":
+            kind = e.attrs.get(W + "fldCharType")
+            if kind == "begin":
+                stack.append([[], False])
+            elif kind == "separate":
+                if stack and not stack[-1][1]:
+                    stack[-1][1] = True
+                    check_field("".join(stack[-1][0]), seg)
+            elif kind == "end":
+                if stack:
+                    top = stack.pop()
+                    if not top[1]:
+                        check_field("".join(top[0]), seg)
+        elif t in (W + "instrText", W + "delInstrText"):
+            if stack and not stack[-1][1]:
+                stack[-1][0].append(itertext_of(e))
+            else:
+                check_field(itertext_of(e), seg)
+        elif t == W + "fldSimple":
+            check_field(e.attrs.get(W + "instr", ""), seg)
+    for top in stack:
+        if not top[1]:
+            check_field("".join(top[0]), seg)
+
+
+# ---------------------------------------------------------------- images (I1, I2: structure and text metadata)
+
+def _exif_texts(tiff):
+    out = []
+    if len(tiff) < 8:
+        return out
+    en = "<" if tiff[:2] == b"II" else ">" if tiff[:2] == b"MM" else None
+    if en is None:
+        return out
+    u16 = lambda o: struct.unpack_from(en + "H", tiff, o)[0]
+    u32 = lambda o: struct.unpack_from(en + "I", tiff, o)[0]
+    seen = set()
+
+    def ifd(off, depth):
+        if off in seen or depth > 3 or off + 2 > len(tiff):
+            return
+        seen.add(off)
+        n = u16(off)
+        for k in range(min(n, 200)):
+            o = off + 2 + 12 * k
+            if o + 12 > len(tiff):
+                return
+            tag, typ, cnt = u16(o), u16(o + 2), u32(o + 4)
+            size = {1: 1, 2: 1, 7: 1}.get(typ, 0) * cnt
+            if size <= 0 or size > (1 << 20):
+                if tag == 0x8769 and typ == 4:
+                    ifd(u32(o + 8), depth + 1)
+                continue
+            data = tiff[o + 8:o + 8 + size] if size <= 4 else tiff[u32(o + 8):u32(o + 8) + size]
+            if tag in (0x010E, 0x013B, 0x8298) and typ == 2:
+                out.append(data.split(b"\x00")[0].decode("utf-8", "replace"))
+            elif tag == 0x9286:
+                body = data[8:]
+                cs = data[:8]
+                out.append(body.decode("utf-16-le" if cs.startswith(b"UNICODE") else "utf-8", "replace").strip("\x00"))
+            elif tag in (0x9C9B, 0x9C9C, 0x9C9D, 0x9C9E, 0x9C9F):
+                out.append(data.decode("utf-16-le", "replace").strip("\x00"))
+        if depth == 0 or True:
+            nxt_o = off + 2 + 12 * n
+            for k in range(min(n, 200)):
+                o = off + 2 + 12 * k
+                if o + 12 <= len(tiff) and u16(o) == 0x8769 and u16(o + 2) == 4:
+                    ifd(u32(o + 8), depth + 1)
+
+    try:
+        ifd(u32(4), 0)
+    except (struct.error, IndexError):
+        pass
+    return [t for t in out if t.strip()]
+
+
+def _xmp_texts(data):
+    data = re.sub(rb"<\?xpacket[^>]*\?>", b"", data)  # the packet wrapper of XMP is a processing instruction
+    root = parse_xml(data)
+    out = []
+    want = {DC + "title", DC + "description", DC + "creator", DC + "subject", N("http://ns.adobe.com/pdf/1.3/") + "Keywords",
+            N("http://ns.adobe.com/xap/1.0/") + "CreatorTool"}
+    for e in descendants(root):
+        if e.tag in want:
+            lis = [x for x in descendants(e) if local(x.tag) == "li"]
+            if lis:
+                out.extend(itertext_of(x) for x in lis)
+            else:
+                out.append(itertext_of(e))
+    return [t for t in out if t.strip()]
+
+
+def _iptc_texts(data):
+    out = []
+    i = data.find(b"8BIM")
+    while 0 <= i < len(data) - 12:
+        rid = struct.unpack_from(">H", data, i + 4)[0]
+        nl = data[i + 6]
+        o = i + 7 + nl + ((nl + 1) % 2)
+        if o + 4 > len(data):
+            break
+        size = struct.unpack_from(">I", data, o)[0]
+        body = data[o + 4:o + 4 + size]
+        if rid == 0x0404:
+            j = 0
+            while j + 5 <= len(body):
+                if body[j] != 0x1C:
+                    break
+                rec, ds, ln = body[j + 1], body[j + 2], struct.unpack_from(">H", body, j + 3)[0]
+                if rec == 2 and ds in (5, 25, 80, 116, 120):
+                    out.append(body[j + 5:j + 5 + ln].decode("utf-8", "replace"))
+                j += 5 + ln
+        i = o + 4 + size + (size % 2)
+        if data[i:i + 4] != b"8BIM":
+            break
+    return out
+
+
+class Inflate:
+    def __init__(self):
+        self.total = 0
+
+    def run(self, raw):
+        d = zlib.decompressobj()
+        try:
+            b = d.decompress(raw, IMG_ONE + 1)
+        except zlib.error:
+            refuse("unreadable", "image.inflate")
+        if len(b) > IMG_ONE or d.unconsumed_tail:
+            refuse("too_large", "image.inflate")
+        self.total += len(b)
+        if self.total > IMG_ALL:
+            refuse("too_large", "image.total")
+        return b
+
+
+def png_walk(data, texts=None):
+    """the structure of a PNG (signature, every CRC, IHDR first, IEND last, nothing after); the text metadata goes to texts"""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        refuse("unreadable", "png.layout")
+    i, first, inf = 8, True, Inflate()
+    while True:
+        if i + 12 > len(data):
+            refuse("unreadable", "png.layout")
+        ln = struct.unpack_from(">I", data, i)[0]
+        typ = data[i + 4:i + 8]
+        body = data[i + 8:i + 8 + ln]
+        if len(body) != ln or i + 12 + ln > len(data):
+            refuse("unreadable", "png.layout")
+        if zlib.crc32(typ + body) & 0xFFFFFFFF != struct.unpack_from(">I", data, i + 8 + ln)[0]:
+            refuse("unreadable", "png.crc")
+        if first and typ != b"IHDR":
+            refuse("unreadable", "png.layout")
+        first = False
+        if texts is not None:
+            if typ == b"tEXt":
+                v = body.split(b"\x00", 1)[-1]
+                texts.append(v.decode("utf-8") if _is_utf8(v) else v.decode("latin-1"))
+            elif typ == b"zTXt":
+                parts = body.split(b"\x00", 1)
+                if len(parts) == 2:
+                    texts.append(inf.run(parts[1][1:]).decode("utf-8", "replace"))
+            elif typ == b"iTXt":
+                key, _, rest = body.partition(b"\x00")
+                if len(rest) >= 2:
+                    flag, rest = rest[0], rest[2:]
+                    _, _, rest = rest.partition(b"\x00")
+                    _, _, rest = rest.partition(b"\x00")
+                    v = inf.run(rest) if flag else rest
+                    if key == b"XML:com.adobe.xmp":
+                        texts.extend(_xmp_texts(v))
+                    else:
+                        texts.append(v.decode("utf-8", "replace"))
+            elif typ == b"eXIf":
+                texts.extend(_exif_texts(body))
+        i += 12 + ln
+        if typ == b"IEND":
+            break
+    if i != len(data):
+        refuse("unreadable", "png.trailing")
+
+
+def _is_utf8(b):
+    try:
+        b.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def jpeg_walk(data, texts=None):
+    if not data.startswith(b"\xff\xd8\xff"):
+        refuse("unreadable", "jpeg.layout")
+    i, n, inf = 2, len(data), Inflate()
+    while i < n:
+        if data[i] != 0xFF:
+            refuse("unreadable", "jpeg.layout")
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        m = data[i]
+        i += 1
+        if m == 0xD9:
+            break
+        if m == 0x01 or 0xD0 <= m <= 0xD8:
+            continue
+        if i + 2 > n:
+            refuse("unreadable", "jpeg.layout")
+        ln = struct.unpack_from(">H", data, i)[0]
+        body = data[i + 2:i + ln]
+        if ln < 2 or i + ln > n:
+            refuse("unreadable", "jpeg.layout")
+        if texts is not None:
+            if m == 0xFE:
+                texts.append(body.decode("utf-8", "replace"))
+            elif m == 0xE1 and body.startswith(b"Exif\x00\x00"):
+                texts.extend(_exif_texts(body[6:]))
+            elif m == 0xE1 and body.startswith(b"http://ns.adobe.com/xap/1.0/\x00"):
+                texts.extend(_xmp_texts(body[29:]))
+            elif m == 0xED and body.startswith(b"Photoshop 3.0\x00"):
+                texts.extend(_iptc_texts(body[14:]))
+        i += ln
+        if m == 0xDA:
+            break
+    if not data.endswith(b"\xff\xd9"):
+        refuse("unreadable", "jpeg.trailing")
+
+
+# ---------------------------------------------------------------- the package (OOXML)
+
+XML_EXT = (".xml", ".rels")
+SYM_PREFIX = ""
+URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
+FORMULA_LOCALS = ("f", "formula", "formula1", "formula2", "calculatedColumnFormula", "totalsRowFormula")
+HEADER_TAGS = ("oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter")
+SVG_ALLOW = set("svg g defs path rect circle ellipse line polyline polygon text tspan linearGradient radialGradient stop clipPath mask use title desc".split())
+PPACTION_OK = ("ppaction://hlinksldjump", "ppaction://hlinkshowjump")
+AUTO_RELS = {
+    "oleobject": "ooxml.embedding", "package": "ooxml.embedding", "vbaproject": "ooxml.macro", "vbadata": "ooxml.macro",
+    "webextension": "ooxml.addin", "webextensiontaskpanes": "ooxml.addin", "externallink": "ooxml.datasource",
+    "attachedtemplate": "ooxml.rel.external", "connections": "ooxml.datasource", "querytable": "ooxml.datasource",
+    "customui": "ooxml.macro", "macrosheet": "ooxml.macro", "dialogsheet": "ooxml.macro", "mailmergesource": "ooxml.datasource",
+    "subdocument": "ooxml.altchunk", "afchunk": "ooxml.altchunk", "control": "ooxml.activex", "activex": "ooxml.activex",
+}
+
+
+def scheme_ok(u):
+    return bool(re.match(r"(https?:|mailto:)", u.strip(), re.I))
+
+
+class Pkg:
+    def __init__(self, data, kind, depth=0, allow_embed=False):
+        self.kind, self.depth = kind, depth
+        self.out = Out()
+        self.names = []
+        self.xml = {}
+        self.head = {}
+        self.rels = {}
+        self.imgtexts = {}
+        self.sizes = {}
+        self.budget = Budget()
+        self.read(data)
+
+    def seg(self, s):
+        self.out.seg(decode_x(s) if self.kind == "xlsx" else s)
+
+    # -- Z3
+    def read(self, data):
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(data))
+        except zipfile.BadZipFile:
+            refuse("unreadable", "zip.layout")
+        infos = [i for i in zf.infolist() if not i.filename.endswith("/")]
+        if len(infos) > ENTRIES_MAX:
+            refuse("too_large", "zip.entries")
+        total = 0
+        for zi in infos:
+            name = zi.filename
+            low = name.lower()
+            keep = low.endswith(XML_EXT + (".vml", ".svg")) or low.endswith((".xlsx",)) and "embeddings/" in low
+            buf = bytearray()
+            n = 0
+            try:
+                with zf.open(zi) as f:
+                    while True:
+                        chunk = f.read(1 << 20)
+                        if not chunk:
+                            break
+                        n += len(chunk)
+                        total += len(chunk)
+                        if n > PART_MAX:
+                            refuse("too_large", "zip.part_size")
+                        if total > TOTAL_MAX:
+                            refuse("too_large", "zip.total_size")
+                        if keep or n <= 64 or low.endswith((".png", ".jpg", ".jpeg")):
+                            buf += chunk
+            except zipfile.BadZipFile as e:
+                refuse("unreadable", "zip.crc" if "CRC" in str(e) else "zip.layout")
+            except (zlib.error, EOFError, NotImplementedError, RuntimeError):
+                refuse("unreadable", "zip.inflate")
+            if n > (1 << 20) and (zi.compress_size == 0 or n / zi.compress_size > RATIO_MAX):
+                refuse("too_large", "zip.ratio")
+            self.names.append(name)
+            self.sizes[name] = n
+            if keep:
+                self.xml[name] = bytes(buf)
+            elif low.endswith((".png", ".jpg", ".jpeg")):
+                b = bytes(buf)
+                texts = []
+                if b.startswith(b"\x89PNG"):
+                    png_walk(b, texts)
+                elif b.startswith(b"\xff\xd8"):
+                    jpeg_walk(b, texts)
+                self.imgtexts[name] = texts
+
+    # -- relationships (O3) and part names (O1, O2, O4)
+    def load_rels(self):
+        for name in self.names:
+            low = name.lower()
+            if not low.endswith(".rels"):
+                continue
+            base = low[:-5]
+            d, b = posixpath.split(base)
+            src = posixpath.join(posixpath.dirname(d), b) if d.endswith("_rels") or d == "_rels" else b
+            if d == "_rels" or d.endswith("/_rels"):
+                src = posixpath.join(posixpath.dirname(d), b) if posixpath.dirname(d) else b
+            root = parse_xml(self.xml[name], self.budget)
+            lst = []
+            for r in root.kids:
+                if local(r.tag) != "Relationship":
+                    continue
+                a = r.attrs
+                lst.append((a.get("Id", ""), a.get("Type", ""), a.get("Target", ""), a.get("TargetMode", "Internal")))
+            self.rels[src] = lst
+            for rid, typ, target, mode in lst:
+                tl = typ.rsplit("/", 1)[-1].lower()
+                if mode.lower() == "external":
+                    if not (tl == "hyperlink" and scheme_ok(target)):
+                        refuse("active_content", "ooxml.rel.external")
+                elif URL_RE.match(target) or target.startswith("\\\\") or target.startswith("//"):
+                    refuse("active_content", "ooxml.rel.absolute")
+                if tl in AUTO_RELS and not (tl == "package" and "chart" in src):
+                    refuse("active_content", AUTO_RELS[tl])
+
+    def check_names(self):
+        allowed = set()
+        for src, lst in self.rels.items():
+            if "chart" in src:
+                for rid, typ, target, mode in lst:
+                    if typ.lower().endswith("/package"):
+                        allowed.add(posixpath.normpath(posixpath.join(posixpath.dirname(src), target)).lstrip("/").lower())
+        for name in self.names:
+            low = name.lower()
+            if "vbaproject" in low or "vbadata" in low or "/macrosheets/" in low or "/dialogsheets/" in low or "customui" in low or "keymapcustomizations" in low or "attachedtoolbars" in low:
+                refuse("active_content", "ooxml.macro")
+            if "/activex/" in low:
+                refuse("active_content", "ooxml.activex")
+            if "/embeddings/" in low and low not in allowed:
+                refuse("active_content", "ooxml.embedding")
+            if "/webextensions/" in low or "/taskpanes" in low:
+                refuse("active_content", "ooxml.addin")
+            if "/externallinks/" in low or low.endswith("/connections.xml") or "/querytables/" in low or "/model/" in low or "datamashup" in low:
+                refuse("active_content", "ooxml.datasource")
+        self.embedded = allowed
+
+    # -- the walk
+    def run(self):
+        self.load_rels()
+        self.check_names()
+        self.fx = Formulas(lambda s: self.seg(s))
+        wb = "xl/workbook.xml"
+        if self.kind == "xlsx" and wb in self.xml:
+            root = parse_xml(self.xml[wb], self.budget)
+            for e in descendants(root):
+                if e.tag == SS + "definedName":
+                    nm = e.attrs.get("name", "")
+                    base = nm.lower().replace("_xlnm.", "")
+                    if base in AUTO_NAMES:
+                        refuse("active_content", "xlsx.autoopen")
+                    self.fx.defined.add(strip_prefix(nm).upper())
+        order = sorted(self.names, key=lambda n: (0 if n in (wb, "word/document.xml", "ppt/presentation.xml") else 1, n))
+        for name in order:
+            self.part(name)
+        for name in order:
+            if name in self.imgtexts:
+                for t in self.imgtexts[name]:
+                    self.seg(t)
+        self.svg_check()
+        for emb in sorted(self.embedded):
+            for n in self.names:
+                if n.lower() == emb and n in self.xml and self.depth == 0:
+                    sub = Pkg(self.xml[n], "xlsx", 1)
+                    sub.run()
+                    for s in sub.out.segs:
+                        self.out.seg(s)
+
+    def part(self, name):
+        low = name.lower()
+        if low.endswith(".rels") or low == "[content_types].xml":
+            if name in self.xml:
+                parse_xml(self.xml[name], self.budget) if low != "[content_types].xml" else parse_xml(self.xml[name], self.budget)
+            return
+        if low.endswith(".vml"):
+            return self.vml(name)
+        if low.endswith(".svg"):
+            return
+        if not low.endswith(".xml") or name not in self.xml:
+            return
+        data = self.xml[name]
+        generic = not low.startswith(("word/", "xl/", "ppt/", "docprops/"))
+        walker = Walker(self, name, low, generic)
+        stream = None
+        if self.kind == "xlsx" and low.startswith("xl/worksheets/"):
+            stream = {SS + "row": lambda e: walker.visit(e, None)}
+        elif low == "xl/sharedstrings.xml":
+            stream = {SS + "si": lambda e: walker.visit(e, None)}
+        root = parse_xml(data, self.budget, stream)
+        if low.startswith("docprops/"):
+            return self.docprops(low, root)
+        if self.kind == "docx" and low.startswith("word/"):
+            scan_fields(root, self.seg)
+        walker.visit(root, None)
+        for rid, typ, target, mode in self.rels.get(low, ()):
+            if mode.lower() == "external" and typ.lower().endswith("/hyperlink"):
+                self.seg(target)
+
+    def docprops(self, low, root):
+        if low == "docprops/core.xml":
+            for e in root.kids:
+                if e.tag in (DC + "title", DC + "subject", DC + "creator", DC + "description", CP + "keywords", CP + "lastModifiedBy", CP + "category"):
+                    self.seg(itertext_of(e))
+        elif low == "docprops/app.xml":
+            for e in root.kids:
+                if e.tag in (EP + "Company", EP + "Manager"):
+                    self.seg(itertext_of(e))
+                elif e.tag == EP + "TitlesOfParts":
+                    for x in descendants(e):
+                        if x.tag == VT + "lpstr":
+                            self.seg(itertext_of(x))
+        elif low == "docprops/custom.xml":
+            for e in descendants(root):
+                if e.tag in (VT + "lpwstr", VT + "lpstr", VT + "bstr"):
+                    self.seg(itertext_of(e))
+
+    def vml(self, name):
+        """a legacy drawing is not always well-formed XML (<br> without end): it is scanned as text"""
+        s = self.xml[name].decode("utf-8", "replace")
+        if re.search(r"<!DOCTYPE|<!ENTITY", s, re.I):
+            refuse("unreadable", "xml.doctype")
+        if re.search(r"<\?(?!xml[\s?])", s):
+            refuse("unreadable", "xml.pi")
+        for m in re.finditer(r"""(?<![\w:-])((?:\w+:)?(?:src|href))\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", s, re.I):
+            v = html.unescape(m.group(2) or m.group(3) or m.group(4) or "").strip()
+            if v and not v.startswith("#"):
+                refuse("active_content", "ooxml.url")
+        for m in re.finditer(r"""(?<![\w:-])(?:o:title|alt|string)\s*=\s*(?:"([^"]*)"|'([^']*)')""", s):
+            self.seg(html.unescape(m.group(1) or m.group(2) or ""))
+        for m in re.finditer(r"<(?:\w+:)?textbox\b[^>]*>(.*?)</(?:\w+:)?textbox>", s, re.I | re.S):
+            for piece in re.split(r"<[^>]*>", m.group(1)):
+                self.seg(html.unescape(piece))
+
+    # -- SVG (O5)
+    def svg_check(self):
+        svgs = [n for n in self.names if n.lower().endswith(".svg")]
+        if not svgs:
+            return
+        fallback = set()
+        for name in self.names:
+            if not name.lower().endswith(".xml") or name not in self.xml:
+                continue
+            low = name.lower()
+            if low.startswith("docprops/") or low == "[content_types].xml":
+                continue
+            root = parse_xml(self.xml[name], Budget())
+            rl = {rid: (typ, target) for rid, typ, target, mode in self.rels.get(low, ())}
+            for e in descendants(root):
+                if e.tag == A + "blip":
+                    for x in descendants(e):
+                        if x.tag == ASVG + "svgBlip":
+                            sid = x.attrs.get(R + "embed")
+                            pid = e.attrs.get(R + "embed")
+                            if sid in rl and pid in rl and rl[pid][1].lower().endswith(".png"):
+                                tgt = posixpath.normpath(posixpath.join(posixpath.dirname(low), rl[sid][1])).lstrip("/")
+                                png = posixpath.normpath(posixpath.join(posixpath.dirname(low), rl[pid][1])).lstrip("/")
+                                if any(n.lower() == png for n in self.names):
+                                    fallback.add(tgt.lower())
+        for name in svgs:
+            if name.lower() not in fallback:
+                refuse("active_content", "svg.no_fallback")
+            self.svg(name)
+
+    def svg(self, name):
+        root = parse_xml(self.xml[name], Budget())
+        if root.tag != SVG + "svg":
+            refuse("active_content", "svg.element")
+        for e in descendants(root):
+            if nsof(e.tag) != SVG or local(e.tag) not in SVG_ALLOW:
+                refuse("active_content", "svg.element")
+            ln = local(e.tag)
+            for k, v in e.attrs.items():
+                kl = local(k)
+                if kl.lower().startswith("on"):
+                    refuse("active_content", "svg.attribute")
+                if kl == "href":
+                    if not v.startswith("#"):
+                        refuse("active_content", "svg.attribute")
+                    continue
+                if re.search(r"@import|javascript:", v, re.I):
+                    refuse("active_content", "svg.attribute")
+                for m in re.finditer(r"url\(\s*([^)]*)\)", v, re.I):
+                    if not m.group(1).strip().strip("'\"").startswith("#"):
+                        refuse("active_content", "svg.attribute")
+            if ln in ("text", "tspan", "title", "desc"):
+                if ln == "text":
+                    self.seg(itertext_of(e))
+                elif ln != "tspan":
+                    self.seg(itertext_of(e))
+
+
+class Walker:
+    """B2: the text of a part. Only text values and text-bearing attributes; hard boundaries between everything but the runs of one paragraph."""
+
+    def __init__(self, pkg, name, low, generic):
+        self.pkg, self.name, self.low, self.generic = pkg, name, low, generic
+        self.kind = pkg.kind
+        self.seg = pkg.seg
+
+    # ---- attributes
+    def attrs(self, e, parent):
+        ln, tag = local(e.tag), e.tag
+        for k, v in e.attrs.items():
+            if not v:
+                continue
+            kl, kn = local(k), nsof(k)
+            if ln in ("docPr", "cNvPr") and kl in ("descr", "title", "name"):
+                self.seg(v)
+            elif kl in ("author", "initials") and kn in (W, W15):
+                self.seg(v)
+            elif ln == "cmAuthor" and kl == "name":
+                self.seg(v)
+            elif ln == "person" and kl == "displayName":
+                self.seg(v)
+            elif tag == SS + "sheet" and kl == "name":
+                self.seg(v)
+            elif tag == SS + "definedName" and kl == "name":
+                self.seg(v)
+            elif ln == "table" and kl in ("name", "displayName") and nsof(tag) == SS:
+                self.seg(v)
+            elif ln == "tableColumn" and kl == "name":
+                self.seg(v)
+            elif ln == "numFmt" and kl == "formatCode":
+                self.seg(format_literals(v))
+            elif ln == "dataValidation" and kl in ("prompt", "promptTitle", "error", "errorTitle"):
+                self.seg(v)
+            elif ln == "hyperlink" and kl in ("display", "tooltip") and kn == "":
+                self.seg(v)
+            elif tag == W + "hyperlink" and kl == "tooltip":
+                self.seg(v)
+            elif ln in ("hlinkClick", "hlinkHover") and kl == "tooltip":
+                self.seg(v)
+            elif tag == W + "lvlText" and kl == "val":
+                self.seg(v)
+            elif tag in (W + "statusText", W + "helpText", W + "listEntry", W + "alias") and kl == "val":
+                self.seg(v)
+            elif tag == W + "default" and kl == "val" and parent is not None and parent.tag == W + "textInput":
+                self.seg(v)
+            elif ln == "textpath" and kl == "string":
+                self.seg(v)
+            elif nsof(tag) == VML and k == "alt":
+                self.seg(v)
+            elif k == O + "title":
+                self.seg(v)
+            elif tag == SS + "cacheField" and kl == "name":
+                self.seg(v)
+            elif tag == SS + "s" and kl == "v" and "pivotcache" in self.low:
+                self.seg(v)
+
+    # ---- refusals of elements (O1, O2, O4, O6, P1)
+    def checks(self, e):
+        tag, ln = e.tag, local(e.tag)
+        if tag in (W + "object", P + "oleObj", O + "OLEObject"):
+            refuse("active_content", "ooxml.ole")
+        if tag in (W + "control", P + "control"):
+            refuse("active_content", "ooxml.activex")
+        if tag in (W + "altChunk", W + "subDoc"):
+            refuse("active_content", "ooxml.altchunk")
+        if ln in ("ddeLink", "oleLink", "mailMerge", "webPublishItems") or (ln == "frameset" and nsof(tag) == W):
+            refuse("active_content", "ooxml.datasource")
+        if ln in ("videoFile", "audioFile", "wavAudioFile", "quickTimeFile") or (ln == "media" and "powerpoint/2010" in tag):
+            refuse("active_content", "pptx.media")
+        if ln == "hlinkHover":
+            refuse("active_content", "pptx.action")
+        if ln == "hlinkClick":
+            act = e.attrs.get("action", "")
+            if act and not act.lower().startswith(PPACTION_OK):
+                refuse("active_content", "pptx.action")
+        if nsof(tag) == VML or ln == "OLEObject":
+            for k, v in e.attrs.items():
+                if (k in ("src", "href") or k == O + "href") and v.strip() and not v.strip().startswith("#"):
+                    refuse("active_content", "ooxml.url")
+        elif O + "href" in e.attrs and not e.attrs[O + "href"].startswith("#"):
+            refuse("active_content", "ooxml.url")
+        if self.kind == "xlsx" and ln in FORMULA_LOCALS and e.text and (nsof(tag) in (SS, "") or "excel/2006/main" in tag):
+            self.pkg.fx.check(e.text)
+        if tag == C + "f" and e.text:
+            self.pkg.fx.check(e.text)
+        if tag == SS + "definedName" and e.text:
+            self.pkg.fx.check(e.text)
+
+    def visit(self, e, parent):
+        tag = e.tag
+        self.attrs(e, parent)
+        self.checks(e)
+        if tag in (W + "p", A + "p"):
+            return self.paragraph(e)
+        if self.kind == "xlsx" or tag.startswith(SS) or tag.startswith(C) or tag.startswith(P):
+            if self.special(e):
+                return
+        for k in e.kids:
+            self.visit(k, e)
+        if self.generic:
+            self.seg(e.text)
+            if parent is not None:
+                pass
+            for k in e.kids:
+                self.seg(k.tail)
+
+    def special(self, e):
+        tag = e.tag
+        if tag in (SS + "si", SS + "is"):
+            self.seg(itertext_of(e))
+            return True
+        if tag == SS + "c":
+            t = e.attrs.get("t")
+            for k in e.kids:
+                if k.tag == SS + "f":
+                    self.attrs(k, e)
+                    self.checks(k)
+                elif k.tag == SS + "v":
+                    if t == "str":
+                        self.seg(itertext_of(k))
+                elif k.tag == SS + "is":
+                    self.seg(itertext_of(k))
+            return True
+        if tag == SS + "comment":
+            for k in e.kids:
+                if k.tag == SS + "text":
+                    self.seg(itertext_of(k))
+            return True
+        if tag == SS + "author":
+            self.seg(itertext_of(e))
+            return True
+        if local(tag) == "threadedComment":
+            for k in e.kids:
+                if local(k.tag) == "text":
+                    self.seg(itertext_of(k))
+            return True
+        if tag in tuple(SS + t for t in HEADER_TAGS):
+            for s in header_sections(itertext_of(e)):
+                self.seg(s)
+            return True
+        if tag in (C + "strCache", C + "strLit"):
+            for pt in e.kids:
+                for v in pt.kids:
+                    if v.tag == C + "v":
+                        self.seg(itertext_of(v))
+            return True
+        if tag in (C + "numCache", C + "numLit"):
+            return True
+        if tag == P + "text":
+            self.seg(itertext_of(e))
+            return True
+        return False
+
+    # ---- paragraphs
+    def paragraph(self, p):
+        buf = []
+
+        def rec(e):
+            for c in e.kids:
+                t = c.tag
+                if t in (W + "t", W + "delText", M + "t", A + "t"):
+                    buf.append(c.text)
+                elif t in (W + "tab", A + "tab"):
+                    buf.append("\t")
+                elif t in (W + "br", W + "cr", A + "br"):
+                    buf.append("\n")
+                elif t == W + "noBreakHyphen":
+                    buf.append("-")
+                elif t == W + "sym":
+                    ch = c.attrs.get(W + "char", "")
+                    try:
+                        code = int(ch, 16)
+                        buf.append(chr(code & 0xFF) if 0xF000 <= code <= 0xF0FF else chr(code))
+                    except ValueError:
+                        pass
+                elif t in (W + "p", A + "p"):
+                    self.visit(c, e)
+                elif t in (W + "instrText", W + "delInstrText"):
+                    pass
+                else:
+                    self.attrs(c, e)
+                    self.checks(c)
+                    rec(c)
+
+        rec(p)
+        self.seg("".join(buf))
+
+
+def run_ooxml(data, kind):
+    pkg = Pkg(data, kind)
+    pkg.run()
+    return pkg.out, "text"
+
+
+# ---------------------------------------------------------------- text, CSV, Markdown
+
+def decode_text(data):
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        refuse("unreadable", "text.encoding")
+
+
+def lines_out(s, out):
+    for line in s.replace("\x1e", " ").splitlines():
+        out.seg(line)
+
+
+NUMERIC = re.compile(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+)?(?:[eE][+-]?\d+)?%?")
+
+
+def csv_field_bad(v):
+    t = v.lstrip(" \"'")
+    if not t:
+        return False
+    c = t[0]
+    if c in "\t\r":
+        return True
+    if c in "=+-@":
+        t2 = t.rstrip()
+        if t2 == "-" or (NUMERIC.fullmatch(t2) and re.search(r"\d", t2)):
+            return False
+        return True
+    return False
+
+
+def run_csv(data):
+    s = decode_text(data)
+    out = Out()
+    csv.field_size_limit(MAX_FULL)
+    try:
+        for row in csv.reader(io.StringIO(s, newline=""), delimiter=",", strict=True):
+            for v in row:
+                if csv_field_bad(v):
+                    refuse("active_content", "csv.formula")
+                for sub in re.split(r"[,;\t|]", v)[1:]:
+                    if csv_field_bad(sub):
+                        refuse("active_content", "csv.formula")
+                out.seg(v)
+    except csv.Error:
+        refuse("unreadable", "csv.syntax")
+    return out, "text"
+
+
+MD_DENY_TAGS = {"script", "iframe", "object", "embed", "style", "form", "meta", "base", "svg", "audio", "video", "link"}
+URL_ATTRS = {"href", "src", "action", "formaction", "data", "background", "poster", "xlink:href"}
+BAD_SCHEMES = ("javascript", "vbscript", "file", "data")
+
+
+def _scheme(u):
+    u = re.sub(r"[\x00-\x20]", "", html.unescape(u))
+    m = re.match(r"([A-Za-z][A-Za-z0-9+.\-]*):", u)
+    return u, (m.group(1).lower() if m else "")
+
+
+def _remote(u):
+    u, sch = _scheme(u)
+    if u.startswith("//"):
+        return True
+    if sch == "data":
+        return not re.match(r"data:image/(png|jpeg)", u, re.I)
+    return bool(sch)
+
+
+class _MD(HTMLParser):
+    def __init__(self):
+        HTMLParser.__init__(self, convert_charrefs=True)
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() in MD_DENY_TAGS:
+            refuse("active_content", "md.element")
+        for k, v in attrs:
+            k = (k or "").lower()
+            v = v or ""
+            if k.startswith("on"):
+                refuse("active_content", "md.attribute")
+            if k == "style" and re.search(r"url\s*\(|@import", v, re.I):
+                refuse("active_content", "md.style")
+            if k in URL_ATTRS and v:
+                u, sch = _scheme(v)
+                if sch in BAD_SCHEMES and not (tag.lower() == "img" and k == "src" and not _remote(v)):
+                    refuse("active_content", "md.url")
+                if tag.lower() in ("img", "source", "image") and k in ("src",) and _remote(v):
+                    refuse("active_content", "md.url")
+            if k == "srcset" and tag.lower() in ("img", "source") and any(_remote(x.strip().split(" ")[0]) for x in v.split(",") if x.strip()):
+                refuse("active_content", "md.url")
+
+    handle_startendtag = handle_starttag
+
+
+def md_check(raw):
+    p = _MD()
+    p.feed(raw)
+    p.close()
+    if re.search(r"<\s*(?:javascript|vbscript|file|data)\s*:", raw, re.I):
+        refuse("active_content", "md.url")
+    defs = {}
+    for m in re.finditer(r"^[ ]{0,3}\[([^\]]+)\]:\s*<?([^\s>]+)", raw, re.M):
+        defs[re.sub(r"\s+", " ", m.group(1)).strip().lower()] = m.group(2)
+    for u in defs.values():
+        _, sch = _scheme(u)
+        if sch in ("javascript", "vbscript", "file"):
+            refuse("active_content", "md.url")
+    for m in re.finditer(r"(!?)\[(?:[^\]\\]|\\.)*\]\(\s*<?([^)>]*)", raw):
+        u, sch = _scheme(m.group(2))
+        if sch in BAD_SCHEMES and not (m.group(1) and not _remote(m.group(2))):
+            refuse("active_content", "md.url")
+        if m.group(1) and _remote(m.group(2)):
+            refuse("active_content", "md.url")
+    for m in re.finditer(r"(!?)\[((?:[^\]\\]|\\.)*)\](?:\[([^\]]*)\])?(?!\()", raw):
+        label = re.sub(r"\s+", " ", (m.group(3) if m.group(3) else m.group(2))).strip().lower()
+        if label in defs:
+            if _scheme(defs[label])[1] in BAD_SCHEMES and not (m.group(1) and not _remote(defs[label])):
+                refuse("active_content", "md.url")
+            if m.group(1) and _remote(defs[label]):
+                refuse("active_content", "md.url")
+
+
+def run_md(data):
+    s = decode_text(data)
+    md_check(s)
+    out = Out()
+    lines_out(html.unescape(s), out)
+    return out, "text"
+
+
+def run_txt(data):
+    out = Out()
+    lines_out(decode_text(data), out)
+    return out, "text"
+
+
+# ---------------------------------------------------------------- PDF (F1-F7)
+
+def _num_set_xref(data, off):
+    """the object numbers one xref section defines, and its /Prev"""
+    if off < 0 or off >= len(data):
+        refuse("unreadable", "pdf.linearized")
+    m = re.compile(rb"\s*").match(data, off)
+    pos = m.end()
+    nums = set()
+    if data.startswith(b"xref", pos):
+        pos += 4
+        while True:
+            pos = re.compile(rb"\s*").match(data, pos).end()
+            if data.startswith(b"trailer", pos):
+                pos += 7
+                break
+            h = re.compile(rb"(\d+)\s+(\d+)[ \t]*[\r\n]+").match(data, pos)
+            if not h:
+                refuse("unreadable", "pdf.linearized")
+            first, count = int(h.group(1)), int(h.group(2))
+            pos = h.end()
+            for k in range(count):
+                e = re.compile(rb"(\d{10})\s(\d{5})\s([nf])\s*").match(data, pos)
+                if not e:
+                    refuse("unreadable", "pdf.linearized")
+                pos = e.end()
+            nums.update(range(first, first + count))
+        end = data.find(b"startxref", pos)
+        tr = data[pos:end if end >= 0 else pos + 2000]
+    else:
+        m = re.compile(rb"(\d+)\s+(\d+)\s+obj\s*<<(.*?)>>\s*stream", re.S).match(data, pos)
+        if not m or b"/XRef" not in m.group(3):
+            refuse("unreadable", "pdf.linearized")
+        tr = m.group(3)
+        sz = re.search(rb"/Size\s+(\d+)", tr)
+        idx = re.search(rb"/Index\s*\[([\d\s]+)\]", tr)
+        if idx:
+            v = [int(x) for x in idx.group(1).split()]
+            for a in range(0, len(v) - 1, 2):
+                nums.update(range(v[a], v[a] + v[a + 1]))
+        elif sz:
+            nums.update(range(0, int(sz.group(1))))
+    pv = re.search(rb"/Prev\s+(\d+)", tr)
+    return nums, int(pv.group(1)) if pv else None
+
+
+def linearized_ok(data):
+    """ISO 32000-1 Annex F, the four conditions the design names; anything less is refused"""
+    head = data[:2048]
+    m = re.match(rb"%PDF-\d\.\d[^\r\n]*[\r\n]+(?:%[^\r\n]*[\r\n]+)?\s*(\d+)\s+(\d+)\s+obj\s*<<(.*?)>>", head, re.S)
+    if not m or b"/Linearized" not in m.group(3):
+        refuse("unreadable", "pdf.linearized")
+    ln = re.search(rb"/L\s+(\d+)", m.group(3))
+    if not ln or int(ln.group(1)) != len(data):
+        refuse("unreadable", "pdf.linearized")
+    starts = [int(x) for x in re.findall(rb"startxref\s+(\d+)", data)]
+    if len(starts) != 2 or data.count(b"%%EOF") > 2:
+        refuse("unreadable", "pdf.linearized")
+    first_nums, prev = _num_set_xref(data, starts[-1])
+    if prev is None or prev == starts[-1] or starts[-1] <= 0:
+        refuse("unreadable", "pdf.linearized")
+    main_nums, prev2 = _num_set_xref(data, prev)
+    if prev2 is not None or first_nums & main_nums:
+        refuse("unreadable", "pdf.linearized")
+
+
+class _Rec(logging.Handler):
+    def __init__(self, linearized=False):
+        logging.Handler.__init__(self, logging.WARNING)
+        self.n = 0
+        self.linearized = linearized
+
+    def emit(self, record):
+        # the first-page xref section of a linearized file does not start at object 0 (Annex F): pypdf says so, and only that is let through
+        if self.linearized and record.getMessage().startswith("Xref table not zero-indexed"):
+            return
+        self.n += 1
+        if os.environ.get("IDP_FILECHECK_DEBUG"):
+            sys.stderr.write("pypdf: " + record.getMessage()[:200] + "\n")
+
+
+def _s(v):
+    try:
+        v = v.get_object()
+    except AttributeError:
+        pass
+    if v is None:
+        return ""
+    if isinstance(v, bytes):
+        return v.decode("utf-16" if v[:2] in (b"\xfe\xff", b"\xff\xfe") else "latin-1", "replace")
+    return str(v)
+
+
+def _plain(rc):
+    return html.unescape(re.sub(r"<[^>]*>", " ", rc))
+
+
+def run_pdf(data):
+    out = Out()
+    if not data.startswith(b"%PDF-"):
+        refuse("unreadable", "pdf.header")
+    i = data.rfind(b"%%EOF")
+    if i < 0 or data[i + 5:].strip(b"\r\n") != b"":
+        refuse("unreadable", "pdf.eof")
+    if re.search(rb"/Encrypt\b", data):
+        refuse("encrypted", "pdf.encrypted")
+    lin = b"/Linearized" in data[:2048]
+    if lin:
+        linearized_ok(data)
+    elif data.count(b"%%EOF") != 1 or len(re.findall(rb"startxref", data)) != 1:
+        refuse("unreadable", "pdf.incremental")
+    import pypdf
+    import pypdf.filters as pf
+    from pypdf.generic import EncodedStreamObject
+    for nm in ("ZLIB_MAX_OUTPUT_LENGTH", "LZW_MAX_OUTPUT_LENGTH", "RUN_LENGTH_MAX_OUTPUT_LENGTH", "MAX_ARRAY_BASED_STREAM_OUTPUT_LENGTH",
+               "JBIG2_MAX_OUTPUT_LENGTH"):
+        if hasattr(pf, nm):
+            setattr(pf, nm, PDF_STREAM)
+    acc = [0]
+    orig = EncodedStreamObject.get_data
+
+    def counted(self, *a, **k):
+        r = orig(self, *a, **k)
+        acc[0] += len(r)
+        if acc[0] > PDF_STREAMS:
+            raise Refuse("too_large", "pdf.total_size")
+        return r
+
+    EncodedStreamObject.get_data = counted
+    rec = _Rec(lin)
+    lg = logging.getLogger("pypdf")
+    lg.addHandler(rec)
+    lg.setLevel(logging.DEBUG)
+    lg.propagate = False
+    partial = False
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for cat in (DeprecationWarning, PendingDeprecationWarning, ResourceWarning, SyntaxWarning, ImportWarning):
+                warnings.simplefilter("ignore", cat)
+            try:
+                reader = pypdf.PdfReader(io.BytesIO(data), strict=True)
+                partial = pdf_structure(reader, out, rec)
+            except Refuse:
+                raise
+            except MemoryError:
+                raise
+            except Exception as e:
+                if os.environ.get("IDP_FILECHECK_DEBUG"):  # test-only: a message may carry text of the file
+                    import traceback
+                    traceback.print_exc()
+                refuse("unreadable", "pdf.structure")
+        if rec.n:
+            if os.environ.get("IDP_FILECHECK_DEBUG"):
+                sys.stderr.write("pypdf logged %d record(s)\n" % rec.n)
+            refuse("unreadable", "pdf.structure")
+        # the text: from here on a page that fails is skipped and counted (checked: partial)
+        for page in reader.pages:
+            txt = None
+            for mode in ("layout", "plain"):
+                try:
+                    txt = page.extract_text(extraction_mode=mode)
+                    break
+                except Refuse:
+                    raise
+                except MemoryError:
+                    raise
+                except Exception as e:
+                    if type(e).__name__ == "LimitReachedError":
+                        refuse("too_large", "pdf.stream_size")
+            if txt is None or not txt.strip():
+                partial = True
+                continue
+            for line in txt.split("\n"):
+                for piece in re.split(r"\s{2,}|\t", line.strip()):
+                    out.seg(piece)
+    finally:
+        EncodedStreamObject.get_data = orig
+        lg.removeHandler(rec)
+    return out, ("partial" if partial else "text")
+
+
+_ACTION_KEYS = ("/AA",)
+
+
+def _check_action(a, where, depth=0):
+    """F4: only /URI (http, https, mailto) and /GoTo; /OpenAction only /GoTo; nothing else, along the /Next chain"""
+    seen = 0
+    todo = [a]
+    while todo:
+        x = todo.pop()
+        seen += 1
+        if seen > 1000:
+            refuse("unreadable", "pdf.structure")
+        x = x.get_object() if hasattr(x, "get_object") else x
+        if x is None or not hasattr(x, "get"):
+            continue
+        s = x.get("/S")
+        s = s.get_object() if hasattr(s, "get_object") else s
+        if s == "/GoTo":
+            pass
+        elif s == "/URI" and where != "open":
+            if not scheme_ok(_s(x.get("/URI"))):
+                refuse("active_content", "pdf.action")
+        else:
+            refuse("active_content", "pdf.action")
+        nxt = x.get("/Next")
+        nxt = nxt.get_object() if hasattr(nxt, "get_object") else nxt
+        if isinstance(nxt, list):
+            todo.extend(nxt)
+        elif nxt is not None:
+            todo.append(nxt)
+
+
+def _get(d, k):
+    v = d.get(k)
+    return v.get_object() if hasattr(v, "get_object") else v
+
+
+def _count_pages(node):
+    """the leaves of the page tree, which must be what /Count says"""
+    stack, n, seen = [node], 0, set()
+    while stack:
+        ref = stack.pop()
+        key = getattr(ref, "idnum", None)
+        x = ref.get_object() if hasattr(ref, "get_object") else ref
+        if key is not None:
+            if key in seen:
+                refuse("unreadable", "pdf.structure")
+            seen.add(key)
+        if x is None or not hasattr(x, "get") or len(seen) > PDF_OBJECTS:
+            refuse("unreadable", "pdf.structure")
+        kids = x.get("/Kids")
+        if kids is not None:
+            kids = kids.get_object() if hasattr(kids, "get_object") else kids
+            if not isinstance(kids, list):
+                refuse("unreadable", "pdf.structure")
+            stack.extend(kids)
+        else:
+            n += 1
+    return n
+
+
+def pdf_structure(reader, out, rec):
+    trailer = reader.trailer
+    if "/Encrypt" in trailer or reader.is_encrypted:
+        refuse("encrypted", "pdf.encrypted")
+    nobj = sum(len(v) for v in reader.xref.values()) if isinstance(reader.xref, dict) else 0
+    if nobj > PDF_OBJECTS:
+        refuse("too_large", "pdf.objects")
+    root = _get(trailer, "/Root")
+    ptree = _get(root, "/Pages")
+    if ptree is None or _count_pages(ptree) != _get(ptree, "/Count"):
+        refuse("unreadable", "pdf.structure")
+    pages = list(reader.pages)
+    if len(pages) > PDF_PAGES:
+        refuse("too_large", "pdf.pages")
+    partial = False
+    info = _get(trailer, "/Info")
+    if info is not None and hasattr(info, "get"):
+        for k in ("/Title", "/Author", "/Subject", "/Keywords", "/Creator", "/Producer"):
+            out.seg(_s(info.get(k)))
+    for k in ("/Perms", "/DSS"):
+        if k in root:
+            refuse("active_content", "pdf.signature")
+    for k in ("/AF", "/Collection"):
+        if k in root:
+            refuse("active_content", "pdf.embedded")
+    if "/AA" in root:
+        refuse("active_content", "pdf.action")
+    names = _get(root, "/Names")
+    if names is not None and hasattr(names, "get"):
+        if "/JavaScript" in names:
+            refuse("active_content", "pdf.javascript")
+        if "/EmbeddedFiles" in names:
+            refuse("active_content", "pdf.embedded")
+    oa = _get(root, "/OpenAction")
+    if isinstance(oa, dict) or hasattr(oa, "keys"):
+        _check_action(oa, "open")
+    elif oa is not None and not isinstance(oa, list):
+        refuse("active_content", "pdf.action")
+    # the form
+    af = _get(root, "/AcroForm")
+    if af is not None and hasattr(af, "get"):
+        if "/XFA" in af:
+            refuse("active_content", "pdf.xfa")
+        if "/SigFlags" in af:
+            refuse("active_content", "pdf.signature")
+        stack, seen = list(_get(af, "/Fields") or []), 0
+        while stack:
+            f = stack.pop()
+            f = f.get_object() if hasattr(f, "get_object") else f
+            seen += 1
+            if seen > 100000:
+                refuse("too_large", "pdf.objects")
+            if f is None or not hasattr(f, "get"):
+                continue
+            if _get(f, "/FT") == "/Sig":
+                refuse("active_content", "pdf.signature")
+            if "/AA" in f:
+                refuse("active_content", "pdf.action")
+            for k in ("/T", "/TU", "/V"):
+                v = _get(f, k)
+                if v is not None and not hasattr(v, "get"):
+                    out.seg(_s(v))
+            opt = _get(f, "/Opt")
+            if isinstance(opt, list):
+                for o in opt:
+                    o = o.get_object() if hasattr(o, "get_object") else o
+                    if isinstance(o, list):
+                        for q in o:
+                            out.seg(_s(q))
+                    else:
+                        out.seg(_s(o))
+            stack.extend(_get(f, "/Kids") or [])
+    # outlines
+    ol = _get(root, "/Outlines")
+    if ol is not None and hasattr(ol, "get"):
+        stack, seen, ids = [ol.get("/First")], 0, set()
+        while stack:
+            it = stack.pop()
+            itr = it.get_object() if hasattr(it, "get_object") else it
+            if itr is None or not hasattr(itr, "get") or id(itr) in ids:
+                continue
+            ids.add(id(itr))
+            seen += 1
+            if seen > 100000:
+                refuse("too_large", "pdf.objects")
+            out.seg(_s(itr.get("/Title")))
+            if "/A" in itr:
+                _check_action(itr.get("/A"), "outline")
+            if "/AA" in itr:
+                refuse("active_content", "pdf.action")
+            stack.append(itr.get("/Next"))
+            stack.append(itr.get("/First"))
+    # pages and annotations
+    for page in pages:
+        cs = page.get("/Contents")  # reading the page's streams now, so that a broken one is a structure error and not a skipped page
+        for c in (cs.get_object() if hasattr(cs, "get_object") else cs) if isinstance(cs.get_object() if hasattr(cs, "get_object") else cs, list) else [cs]:
+            if c is not None and hasattr(c, "get_object"):
+                c.get_object()
+        if "/AA" in page:
+            refuse("active_content", "pdf.action")
+        if "/AF" in page:
+            refuse("active_content", "pdf.embedded")
+        annots = _get(page, "/Annots") or []
+        for an in annots:
+            an = an.get_object() if hasattr(an, "get_object") else an
+            if an is None or not hasattr(an, "get"):
+                continue
+            st = _get(an, "/Subtype")
+            if st == "/FileAttachment":
+                refuse("active_content", "pdf.embedded")
+            if st in ("/RichMedia", "/3D", "/Movie", "/Sound", "/Screen"):
+                refuse("active_content", "pdf.media")
+            if _get(an, "/FT") == "/Sig":
+                refuse("active_content", "pdf.signature")
+            if "/AA" in an:
+                refuse("active_content", "pdf.action")
+            if "/A" in an:
+                if st != "/Link":
+                    refuse("active_content", "pdf.action")
+                _check_action(an.get("/A"), "link")
+                a = _get(an, "/A")
+                if a is not None and hasattr(a, "get") and _get(a, "/S") == "/URI":
+                    out.seg(_s(a.get("/URI")))
+            for k in ("/Contents", "/T", "/Subj"):
+                v = _get(an, k)
+                if v is not None and not hasattr(v, "get"):
+                    out.seg(_s(v))
+            rc = _get(an, "/RC")
+            if rc is not None and not hasattr(rc, "get"):
+                out.seg(_plain(_s(rc)))
+            if st == "/Widget":
+                for k in ("/T", "/TU", "/V"):
+                    pass
+    # page labels
+    pl = _get(root, "/PageLabels")
+    if pl is not None and hasattr(pl, "get"):
+        nums = _get(pl, "/Nums") or []
+        for k in range(1, len(nums), 2):
+            d = nums[k].get_object() if hasattr(nums[k], "get_object") else nums[k]
+            if hasattr(d, "get") and "/P" in d:
+                out.seg(_s(d.get("/P")))
+    # the structure tree: /Alt and /ActualText
+    st = _get(root, "/StructTreeRoot")
+    if st is not None and hasattr(st, "get"):
+        stack, seen = [st.get("/K")], 0
+        while stack:
+            x = stack.pop()
+            x = x.get_object() if hasattr(x, "get_object") else x
+            seen += 1
+            if seen > 200000:
+                break
+            if isinstance(x, list):
+                stack.extend(x)
+            elif hasattr(x, "get"):
+                for k in ("/Alt", "/ActualText"):
+                    if k in x:
+                        out.seg(_s(x.get(k)))
+                stack.append(x.get("/K"))
+    # XMP
+    md = _get(root, "/Metadata")
+    if md is not None and hasattr(md, "get_data"):
+        try:
+            for t in _xmp_texts(md.get_data()):
+                out.seg(t)
+        except Refuse:
+            partial = True
+    return partial
+
+
+# ---------------------------------------------------------------- main
+
+def run_png(data):
+    png_walk(data)
+    return None, "image"
+
+
+def run_jpg(data):
+    jpeg_walk(data)
+    return None, "image"
+
+
+def analyse(ext, data):
+    if ext in ("docx", "xlsx", "pptx"):
+        return run_ooxml(data, ext)
+    if ext == "pdf":
+        return run_pdf(data)
+    if ext == "csv":
+        return run_csv(data)
+    if ext == "md":
+        return run_md(data)
+    if ext == "txt":
+        return run_txt(data)
+    if ext == "png":
+        return run_png(data)
+    if ext in ("jpg", "jpeg"):
+        return run_jpg(data)
+    refuse("not_allowed", "type.extension")
+
+
+def read_input(path):
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            return f.read()
+    d = os.path.dirname(path)
+    chunks = sorted(n for n in os.listdir(d) if re.fullmatch(r"c\d{5}", n))
+    if not chunks:
+        raise FileNotFoundError("no input")
+    buf = bytearray()
+    for n in chunks:
+        with open(os.path.join(d, n), "rb") as f:
+            buf += f.read()
+    return bytes(buf)
+
+
+def emit(obj):
+    b = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
+    if len(b) > MAX_OUTPUT:
+        obj = {"v": 1, "sha256": obj["sha256"], "verdict": "too_large", "detail": "text.size", "checked": "text"}
+        b = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    sys.stdout.buffer.write(b + b"\n")
+    sys.stdout.buffer.flush()
+
+
+def main(argv):
+    if len(argv) != 3:
+        sys.stderr.write("usage: filecheck <sha256> <path>\n")
+        return 2
+    expected, path = argv[1].lower(), argv[2]
+    try:
+        data = read_input(path)
+    except OSError as e:
+        sys.stderr.write(type(e).__name__ + "\n")
+        return 4
+    got = hashlib.sha256(data).hexdigest()
+    obj = {"v": 1, "sha256": got, "verdict": "ok", "detail": "", "checked": "text"}
+    ext = os.path.splitext(path)[1].lstrip(".").lower()
+    try:
+        if got != expected:
+            refuse("unreadable", "input_hash")
+        res, checked = analyse(ext, data)
+        obj["checked"] = checked
+        if res is not None:
+            obj["full"] = res.full()
+    except Refuse as r:
+        obj.update(verdict=r.verdict, detail=r.detail, checked="text")
+        obj.pop("full", None)
+    except MemoryError:
+        sys.stderr.write("MemoryError\n")
+        return 3
+    except RecursionError:
+        sys.stderr.write("RecursionError\n")
+        return 4
+    except Exception as e:  # no traceback: it could echo the file
+        sys.stderr.write(type(e).__name__ + "\n")
+        return 4
+    emit(obj)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

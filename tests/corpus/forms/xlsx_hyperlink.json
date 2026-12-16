@@ -1,0 +1,19 @@
+{
+ "case": "xlsx_hyperlink",
+ "name": "xlsx_hyperlink.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet1",
+  "链接",
+  "网址",
+  "报告",
+  "元",
+  "https://www.example.com/report?id=7",
+  "打开报告",
+  "打开报告",
+  "官网",
+  "打开官网",
+  "回到顶部",
+  "https://www.example.com/"
+ ]
+}

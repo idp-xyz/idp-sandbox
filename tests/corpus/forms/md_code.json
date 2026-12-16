@@ -1,0 +1,13 @@
+{
+ "case": "md_code",
+ "name": "md_code.md",
+ "checked": "text",
+ "segments": [
+  "# 代码示例",
+  "```python",
+  "print('hello')",
+  "x = 1 + 1",
+  "```",
+  "行内 `code` 与 <script> 的转义写法。"
+ ]
+}

@@ -1,0 +1,13 @@
+{
+ "case": "xlsx_header_codes",
+ "name": "xlsx_header_codes.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet1",
+  "打印",
+  "打印设置",
+  "元",
+  "机密",
+  "第页"
+ ]
+}

@@ -1,0 +1,14 @@
+{
+ "case": "md_html_plain",
+ "name": "md_html_plain.md",
+ "checked": "text",
+ "segments": [
+  "# 说明",
+  "<p align=\"center\"><b>加粗</b> 和 <i>斜体</i></p>",
+  "<table><tr><td>单元格</td></tr></table>",
+  "<details><summary>更多</summary>内容</details>",
+  "[官网](https://www.example.com/a?b=1) 与 [锚点](#top)",
+  "![内嵌图](data:image/png;base64,iVBORw0KGgo=)",
+  "![本地图](images/a.png)"
+ ]
+}

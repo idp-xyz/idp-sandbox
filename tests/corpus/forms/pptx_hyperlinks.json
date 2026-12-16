@@ -1,0 +1,16 @@
+{
+ "case": "pptx_hyperlinks",
+ "name": "pptx_hyperlinks.pptx",
+ "checked": "text",
+ "segments": [
+  "链接",
+  "标题占位符 1",
+  "单击此处编辑母版标题样式",
+  "链接",
+  "官网",
+  "官网",
+  "下一页",
+  "下一页",
+  "https://www.example.com/"
+ ]
+}

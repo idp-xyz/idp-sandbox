@@ -1,0 +1,14 @@
+{
+ "case": "md_front_matter",
+ "name": "md_front_matter.md",
+ "checked": "text",
+ "segments": [
+  "---",
+  "title: 季度报告",
+  "author: 办公助手",
+  "---",
+  "# 正文",
+  "第一段。",
+  "第二段。"
+ ]
+}

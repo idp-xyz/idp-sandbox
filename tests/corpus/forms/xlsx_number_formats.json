@@ -1,0 +1,12 @@
+{
+ "case": "xlsx_number_formats",
+ "name": "xlsx_number_formats.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet1",
+  "数字格式",
+  "18 位编号",
+  "占比",
+  "元"
+ ]
+}

@@ -1,0 +1,10 @@
+{
+ "case": "txt_crlf",
+ "name": "txt_crlf.txt",
+ "checked": "text",
+ "segments": [
+  "第一行",
+  "第二行",
+  "第四行"
+ ]
+}

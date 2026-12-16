@@ -1,0 +1,11 @@
+{
+ "case": "docx_date_field",
+ "name": "docx_date_field.docx",
+ "checked": "text",
+ "segments": [
+  "报告日期：2026年12月16日",
+  "创建日期：2026-12-16",
+  "编号：1",
+  "日期域"
+ ]
+}

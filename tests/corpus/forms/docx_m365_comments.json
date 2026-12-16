@@ -1,0 +1,14 @@
+{
+ "case": "docx_m365_comments",
+ "name": "docx_m365_comments.docx",
+ "checked": "text",
+ "segments": [
+  "需要核对的句子。",
+  "批注",
+  "张三",
+  "ZS",
+  "这里的数字需要核对。",
+  "张三",
+  "李四"
+ ]
+}

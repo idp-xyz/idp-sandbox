@@ -1,0 +1,13 @@
+{
+ "case": "pptx_two_paragraphs",
+ "name": "pptx_two_paragraphs.pptx",
+ "checked": "text",
+ "segments": [
+  "多段",
+  "标题占位符 1",
+  "单击此处编辑母版标题样式",
+  "文本框 1",
+  "第一段的两个片段",
+  "第二段 13800 138000"
+ ]
+}

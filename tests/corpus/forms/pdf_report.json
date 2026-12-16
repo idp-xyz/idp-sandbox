@@ -1,0 +1,14 @@
+{
+ "case": "pdf_report",
+ "name": "pdf_report.pdf",
+ "checked": "text",
+ "segments": [
+  "Quarterly report",
+  "Finance",
+  "md2pdf",
+  "Quarterly report 2026 Q4",
+  "Revenue grew 12.5% over the previous quarter.",
+  "Contact the finance department for details.",
+  "Page 1 of 1"
+ ]
+}

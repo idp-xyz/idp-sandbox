@@ -1,0 +1,9 @@
+{
+ "case": "docx_sensitivity",
+ "name": "docx_sensitivity.docx",
+ "checked": "text",
+ "segments": [
+  "内部：本文件带有敏感度标签。",
+  "敏感度标签"
+ ]
+}

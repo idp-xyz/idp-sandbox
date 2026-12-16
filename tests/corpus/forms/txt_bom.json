@@ -1,0 +1,9 @@
+{
+ "case": "txt_bom",
+ "name": "txt_bom.txt",
+ "checked": "text",
+ "segments": [
+  "带字节顺序标记的文本",
+  "第二行"
+ ]
+}

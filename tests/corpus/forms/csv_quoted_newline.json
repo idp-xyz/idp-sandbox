@@ -1,0 +1,13 @@
+{
+ "case": "csv_quoted_newline",
+ "name": "csv_quoted_newline.csv",
+ "checked": "text",
+ "segments": [
+  "编号",
+  "说明",
+  "1",
+  "第一行\n第二行",
+  "2",
+  "普通"
+ ]
+}

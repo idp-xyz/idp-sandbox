@@ -1,0 +1,15 @@
+{
+ "case": "pptx_picture",
+ "name": "pptx_picture.pptx",
+ "checked": "text",
+ "segments": [
+  "图片",
+  "标题占位符 1",
+  "单击此处编辑母版标题样式",
+  "标题 1",
+  "带图的幻灯片",
+  "图片 4",
+  "公司标志",
+  "Created with python-pptx"
+ ]
+}

@@ -1,0 +1,15 @@
+{
+ "case": "xlsx_names_lambda",
+ "name": "xlsx_names_lambda.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet1",
+  "ADD2",
+  "税率",
+  "_xlnm.Print_Area",
+  "命名公式",
+  "输入",
+  "元",
+  ","
+ ]
+}
