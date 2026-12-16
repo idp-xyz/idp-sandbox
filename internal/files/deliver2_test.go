@@ -277,3 +277,37 @@ func TestUtf16PartsAreStreamedAndTheirRatioIsCheckedWhileReading(t *testing.T) {
 	bad := pkg{kind: "docx", extra: []zent{{name: "customXml/item1.xml", data: append(utf16le(`<?xml version="1.0" encoding="UTF-16"?><a>`), 0x00, 0xd8, 0x61, 0x00, '<', 0, '/', 0, 'a', 0, '>', 0)}}}
 	mustRefuse(t, "a.docx", bad.bytes(), VerdictUnreadable)
 }
+
+// the fix of the last review: the image types producers really write, and content types with parameters
+func TestImageTypeAliasesAndContentTypeParameters(t *testing.T) {
+	png := pngOf(ihdr(2, 2), idat(), pngChunk("IEND", nil))
+	ov := func(part, ct string) string { return `<Override PartName="/` + part + `" ContentType="` + ct + `"/>` }
+	for name, c := range map[string]struct {
+		file, ct string
+		data     []byte
+	}{
+		"png as image/x-png":      {"word/media/image1.png", "image/x-png", png},
+		"png as IMAGE/PNG":        {"word/media/image1.png", "IMAGE/PNG", png},
+		"jpg as image/jpg":        {"word/media/image1.jpg", "image/jpg", jpegCore()},
+		"jpeg as image/pjpeg":     {"word/media/image1.jpeg", "image/pjpeg", jpegCore()},
+		"jpeg as image/jpeg":      {"word/media/image1.jpeg", "image/jpeg", jpegCore()},
+		"a type with a parameter": {"word/media/image1.png", "image/png; charset=binary", png},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mustOK(t, "a.docx", pkg{kind: "docx", extra: []zent{{name: c.file, data: c.data}}, ctXML: ov(c.file, c.ct)}.bytes())
+		})
+	}
+	mustRefuse(t, "a.docx", pkg{kind: "docx", extra: []zent{{name: "word/media/image1.png", data: png}}, ctXML: ov("word/media/image1.png", "image/gif")}.bytes(), VerdictActive)
+	hdr := `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:hdr>`
+	for name, ct := range map[string]string{
+		"relationships with a parameter on a header": TypeRels + "; charset=utf-8",
+		"relationships in capitals with a space":     "Application/Vnd.Openxmlformats-Package.Relationships+XML ;x=y",
+		"vml with a parameter on a header":           "application/vnd.openxmlformats-officedocument.vmlDrawing;v=1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			mustRefuse(t, "a.docx", pkg{kind: "docx", extra: []zent{{name: "word/header1.xml", data: []byte(xmlDecl + hdr)}}, ctXML: ov("word/header1.xml", ct)}.bytes(), VerdictActive)
+		})
+	}
+	// and a right pair with a parameter is a right pair
+	mustOK(t, "a.docx", pkg{kind: "docx", extra: []zent{{name: "word/fonts/font1.odttf", data: []byte("fontbytes")}}, ctXML: ov("word/fonts/font1.odttf", "application/vnd.openxmlformats-officedocument.obfuscatedFont; x=1")}.bytes())
+}

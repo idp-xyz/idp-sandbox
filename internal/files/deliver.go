@@ -1008,12 +1008,13 @@ func checkPackage(ext string, parts []*part, byName map[string]*part, depth int)
 	if !ok {
 		return ref(VerdictUnreadable, "ooxml.no_content_types")
 	}
-	typeOf := func(name string) string {
+	typeOf := func(name string) string { // the type as the Python side reads it: without its parameters, trimmed, lower case
 		l := strings.ToLower(name)
-		if t, ok := overrides[l]; ok {
-			return t
+		t, ok := overrides[l]
+		if !ok {
+			t = defaults[strings.TrimPrefix(path.Ext(l), ".")]
 		}
-		return defaults[strings.TrimPrefix(path.Ext(l), ".")]
+		return strings.ToLower(strings.TrimSpace(strings.SplitN(t, ";", 2)[0]))
 	}
 	// the main part and its type (Z4)
 	rootRels, ok := parseRels(byName["_rels/.rels"].data)
@@ -1175,15 +1176,9 @@ func checkMediaPart(p *part, l, ct string) (r *Refusal, embedded bool) {
 		if !bytes.HasPrefix(p.head, magicPNG) {
 			return ref(VerdictActive, "ooxml.media.sniff"), false
 		}
-		if lct != "image/png" {
-			return ref(VerdictActive, "ooxml.content_type"), false
-		}
 	case ext == ".jpg" || ext == ".jpeg":
 		if !bytes.HasPrefix(p.head, magicJPG) {
 			return ref(VerdictActive, "ooxml.media.sniff"), false
-		}
-		if lct != "image/jpeg" {
-			return ref(VerdictActive, "ooxml.content_type"), false
 		}
 	case ext == ".odttf" || ext == ".fntdata": // their type is held to by the table above
 	case ext == ".ttf" || ext == ".otf" || ext == ".ttc": // an embedded font, by its bytes

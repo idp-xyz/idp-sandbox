@@ -459,3 +459,11 @@ Kubernetes 上真实的 ConfigMap 分块挂载、gVisor RuntimeClass 与 `ulimit
 | 5xx 是 `delivery_unknown` | `TestADeliveryThatMayHaveBeenTakenIsNotAFailure` |
 | 流式 UTF-16 | 对旧代码跑新测试：418 MiB（红） |
 | Python 一侧（表、`.rels` 位置、Markdown 代码不再去掉） | 见 `internal/filecheck/fixround_test.go`；Python 里"跳过"收窄后的那条是纵深防御，由表覆盖 |
+
+## 第 3 轮之后的三处小修（D66–D68；决策人委托维护方决定）
+
+**D66 `check-images` 查全。** 审查拿构造的文件试，旧脚本只拦住了 `FROM python:3.12-slim`。现在 `deploy/check-images.py`（`check-images.sh` 调它）：`FROM` 只放 `scratch`、前面用 `AS` 声明过的阶段名、`${ARG}` 和镜像仓库的名字，裸的 `python`、`alpine` 与没声明过的阶段名都拒；被 `FROM` 用到的 ARG 的默认值必须是镜像仓库的名字（裸名字也拒，ARG 名里有数字也认）；任何带 `:` 或 `/` 的 ARG 默认值同样；脚本里每个 `--build-arg 名=值`、每个 `${名:-值}`，只要名字被某个 `FROM` 用到或含 BASE、IMAGE、IMG，值就必须是镜像仓库的名字、本仓库自己的镜像（`idp-…`）或变量（数字与布尔的开关不算镜像）。`TestEveryBaseImageIsTheMirrorsAndTheCheckSeesAFloatingOne` 加了 10 种构造的情形，对旧脚本 9 种没被看见（红），对新脚本全部看见；仓库自己通过。
+
+**D67 图片类型的别名。** 生产者写的 `image/x-png`（`.png`），`image/jpg`、`image/pjpeg`（`.jpg`、`.jpeg`）都认；表在 `internal/files/parttypes.go` 与 Python 的 `PART_TYPES` 两边同改，`TestPartTypesTablesAreTheSameInGoAndPython` 仍然成立。别的图片类型（如 `image/gif`）照拒。
+
+**D68 内容类型的参数。** Go 和 Python 现在同样处理：去掉 `;` 之后的参数、去空白、转小写，再比较。带参数的 relationships 类型挂在 header 上，Go 也拒（`TestImageTypeAliasesAndContentTypeParameters`，Python 一侧 `TestImageTypeAliasesAndParametersInTheExtractor`，对旧代码都是红）。

@@ -602,3 +602,25 @@ func TestPartTypesTablesAreTheSameInGoAndPython(t *testing.T) {
 		t.Errorf("the type table differs:\n python %v\n go     %v", py.TypeOnlyExt, files.TypeOnlyExt)
 	}
 }
+
+// the fix of the last review: the producers' image aliases are fine, and parameters of a content type do not hide it
+func TestImageTypeAliasesAndParametersInTheExtractor(t *testing.T) {
+	hdrCT := "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"
+	hdr := xmlH + `<w:hdr ` + nsDoc + `>` + para(run1("页眉")) + `</w:hdr>`
+	docBody := kv{"word/document.xml", docPart(para(run1("x")))}
+	for _, ct := range []string{"image/x-png", "IMAGE/PNG", "image/png; charset=binary"} {
+		d := pkgx("word/document.xml", ctDocMain, [][2]string{{"word/media/image1.png", ct}}, "", docBody, kv{"word/media/image1.png", string(png())})
+		okFull(t, "docx", d)
+	}
+	for _, c := range [][2]string{{"word/media/image1.jpg", "image/jpg"}, {"word/media/image1.jpeg", "image/pjpeg"}} {
+		d := pkgx("word/document.xml", ctDocMain, [][2]string{{c[0], c[1]}}, "", docBody, kv{c[0], string(jpeg())})
+		okFull(t, "docx", d)
+	}
+	d := pkgx("word/document.xml", ctDocMain, [][2]string{{"word/media/image1.png", "image/gif"}}, "", docBody, kv{"word/media/image1.png", string(png())})
+	refused(t, "docx", d, "active_content", "ooxml.content_type")
+	for _, ct := range []string{"application/vnd.openxmlformats-package.relationships+xml; charset=utf-8", "Application/Vnd.Openxmlformats-Package.Relationships+XML ;x=y"} {
+		d := pkgx("word/document.xml", ctDocMain, [][2]string{{"word/header1.xml", ct}}, "", docBody, kv{"word/header1.xml", hdr})
+		refused(t, "docx", d, "active_content", "ooxml.content_type")
+	}
+	_ = hdrCT
+}

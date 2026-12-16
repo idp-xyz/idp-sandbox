@@ -857,9 +857,9 @@ PART_TYPES = {
     ".vml": ["application/vnd.openxmlformats-officedocument.vmldrawing"],
     ".odttf": ["application/vnd.openxmlformats-officedocument.obfuscatedfont"],
     ".fntdata": ["application/x-fontdata"],
-    ".png": ["image/png"],
-    ".jpg": ["image/jpeg"],
-    ".jpeg": ["image/jpeg"],
+    ".png": ["image/png", "image/x-png"],
+    ".jpg": ["image/jpeg", "image/jpg", "image/pjpeg"],
+    ".jpeg": ["image/jpeg", "image/jpg", "image/pjpeg"],
 }
 TYPE_ONLY_EXT = {
     "application/vnd.openxmlformats-package.relationships+xml": ".rels",

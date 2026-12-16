@@ -17,9 +17,9 @@ var PartExtTypes = map[string][]string{
 	".vml":     {TypeVML},
 	".odttf":   {TypeObfFont},
 	".fntdata": {TypeFontData},
-	".png":     {"image/png"},
-	".jpg":     {"image/jpeg"},
-	".jpeg":    {"image/jpeg"},
+	".png":     {"image/png", "image/x-png"},
+	".jpg":     {"image/jpeg", "image/jpg", "image/pjpeg"},
+	".jpeg":    {"image/jpeg", "image/jpg", "image/pjpeg"},
 }
 
 // TypeOnlyExt: a content type in the table is carried by this extension only (a relationships type on a header, a VML type on a worksheet, are refused),
