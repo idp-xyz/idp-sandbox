@@ -278,7 +278,7 @@ func TestExportRunIsOneFixedArgvWithoutNetwork(t *testing.T) {
 // forced to .pdf and cleaned, and the workspace deleted afterwards.
 func TestExportDeliversThePDFAndDeletesTheWorkspace(t *testing.T) {
 	r := newRig(t, true, nil)
-	res := r.export(t, "bob", map[string]any{"markdown": "# 报告\n\n正文", "name": "../../x.sh"})
+	res := r.export(t, "bob", map[string]any{"markdown": "# 报告\n\n正文", "name": "x.pdf"})
 	if res["isError"] != nil {
 		t.Fatalf("%v", res)
 	}
@@ -303,7 +303,7 @@ func TestExportWithoutATicketIsTheSameRefusalAsExportFile(t *testing.T) {
 	r := newRig(t, true, nil)
 	other := callAs(t, r.ts, "bob", "sandbox_export_file", map[string]any{"workspaceId": strings.Repeat("a", 32), "path": "a.pdf", "target": "output"})
 	for name, target := range map[string]string{"no ticket": "output", "someone else's": ticket("acme", "eve", "write"), "a read ticket": ticket("acme", "bob", "read")} {
-		res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n", "target": target})
+		res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n.pdf", "target": target})
 		if res["isError"] != true || codeOf(res) != "no_delivery" {
 			t.Errorf("%s: %v", name, res)
 		}
@@ -324,7 +324,7 @@ func TestExportWithoutATicketIsTheSameRefusalAsExportFile(t *testing.T) {
 func TestExportHasNoMarkdownFormat(t *testing.T) {
 	r := newRig(t, true, nil)
 	for _, f := range []string{"md", "pdf", "docx"} {
-		res := r.export(t, "bob", map[string]any{"markdown": "# x", "name": "n", "format": f})
+		res := r.export(t, "bob", map[string]any{"markdown": "# x", "name": "n.pdf", "format": f})
 		if res["isError"] != true || codeOf(res) != "invalid_input" {
 			t.Errorf("format %q: %v", f, res)
 		}
@@ -351,19 +351,19 @@ func TestExportDoesNotUseTheMembersQuotaAndIsRateLimited(t *testing.T) {
 		t.Fatalf("the ninth workspace was allowed: %v", res)
 	}
 	for i := 1; i <= 6; i++ {
-		if res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n"}); res["isError"] != nil {
+		if res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n.pdf"}); res["isError"] != nil {
 			t.Fatalf("export %d with 8 workspaces held: %v", i, res)
 		}
 	}
 	runs := r.be.runCount()
-	res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n"})
+	res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n.pdf"})
 	if res["isError"] != true || codeOf(res) != "rate_limited" {
 		t.Fatalf("the 7th export: %v", res)
 	}
 	if r.be.runCount() != runs {
 		t.Error("the refused export still ran")
 	}
-	if res := r.export(t, "carol", map[string]any{"markdown": "x", "name": "n"}); res["isError"] != nil {
+	if res := r.export(t, "carol", map[string]any{"markdown": "x", "name": "n.pdf"}); res["isError"] != nil {
 		t.Errorf("another member is limited: %v", res)
 	}
 	if r.m.Count() != 8 {
@@ -376,13 +376,13 @@ func TestExportPoolFullIsCapacity(t *testing.T) {
 	r := newRig(t, true, func(c *sandbox.Config) { c.MaxExports = 1 })
 	r.be.entered, r.be.gate = make(chan struct{}, 4), make(chan struct{})
 	done := make(chan map[string]any)
-	go func() { done <- r.export(t, "bob", map[string]any{"markdown": "x", "name": "n"}) }()
+	go func() { done <- r.export(t, "bob", map[string]any{"markdown": "x", "name": "n.pdf"}) }()
 	select {
 	case <-r.be.entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the first export never ran")
 	}
-	res := r.export(t, "carol", map[string]any{"markdown": "x", "name": "n"})
+	res := r.export(t, "carol", map[string]any{"markdown": "x", "name": "n.pdf"})
 	if res["isError"] != true || codeOf(res) != "capacity" {
 		t.Errorf("a full pool: %v", res)
 	}
@@ -391,7 +391,7 @@ func TestExportPoolFullIsCapacity(t *testing.T) {
 		t.Errorf("the first export: %v", res)
 	}
 	r.be.entered = nil
-	if res := r.export(t, "carol", map[string]any{"markdown": "x", "name": "n"}); res["isError"] != nil {
+	if res := r.export(t, "carol", map[string]any{"markdown": "x", "name": "n.pdf"}); res["isError"] != nil {
 		t.Errorf("the pool is not free again: %v", res)
 	}
 }
@@ -440,7 +440,7 @@ func TestExportErrorCodes(t *testing.T) {
 			r := newRig(t, true, nil)
 			r.be.run = c.run
 			args := c.args
-			args["name"] = "n"
+			args["name"] = "n.pdf"
 			res := r.export(t, "bob", args)
 			if res["isError"] != true || codeOf(res) != c.code {
 				t.Fatalf("%v", res)
@@ -464,14 +464,14 @@ func TestExportFullPoolDoesNotChargeTheRate(t *testing.T) {
 	r := newRig(t, true, func(c *sandbox.Config) { c.MaxExports = 1 })
 	r.be.entered, r.be.gate = make(chan struct{}, 4), make(chan struct{})
 	done := make(chan map[string]any)
-	go func() { done <- r.export(t, "carol", map[string]any{"markdown": "x", "name": "n"}) }()
+	go func() { done <- r.export(t, "carol", map[string]any{"markdown": "x", "name": "n.pdf"}) }()
 	select {
 	case <-r.be.entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the first export never ran")
 	}
 	for i := 0; i < 6; i++ {
-		if res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n"}); codeOf(res) != "capacity" {
+		if res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n.pdf"}); codeOf(res) != "capacity" {
 			t.Fatalf("refusal %d: %v", i, res)
 		}
 	}
@@ -479,11 +479,11 @@ func TestExportFullPoolDoesNotChargeTheRate(t *testing.T) {
 	<-done
 	r.be.entered = nil
 	for i := 1; i <= 6; i++ {
-		if res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n"}); res["isError"] != nil {
+		if res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n.pdf"}); res["isError"] != nil {
 			t.Fatalf("export %d after the pool freed: %v", i, res)
 		}
 	}
-	if res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n"}); codeOf(res) != "rate_limited" {
+	if res := r.export(t, "bob", map[string]any{"markdown": "x", "name": "n.pdf"}); codeOf(res) != "rate_limited" {
 		t.Errorf("the 7th: %v", res)
 	}
 }
@@ -573,7 +573,37 @@ func TestOwnerQuotaAndRenderTimeoutHaveTheirOwnCodes(t *testing.T) {
 	r2.be.run = func(sandbox.RunSpec, *expBE) (sandbox.RunResult, error) {
 		return sandbox.RunResult{ExitCode: 137, TimedOut: true}, nil
 	}
-	if res := r2.export(t, "bob", map[string]any{"markdown": "x", "name": "n"}); codeOf(res) != "render_timeout" {
+	if res := r2.export(t, "bob", map[string]any{"markdown": "x", "name": "n.pdf"}); codeOf(res) != "render_timeout" {
 		t.Errorf("a render timeout: %v", res)
+	}
+}
+
+// D41 (D257): the name the HOST checked is the name the member sees: document_export takes the name only if ExportName leaves it as it is (HOST gives
+// the name ExportName makes), and refuses every other, so that nothing is dropped, swapped, trimmed or cut after the check.
+func TestADocumentExportNameThatExportNameWouldChangeIsRefused(t *testing.T) {
+	r := newRig(t, true, nil)
+	for name, n := range map[string]string{
+		"no extension":               "n",
+		"another extension":          "x.sh",
+		"a directory part":           "../../x.pdf",
+		"a replacement character":    "J2BL\uFFFDOCK.pdf",
+		"a zero-width space":         "J2BL\u200bOCK.pdf",
+		"a variation selector":       "J2BL\uFE0FOCK.pdf",
+		"a leading space":            " n.pdf",
+		"a trailing dot in the stem": "n..pdf",
+		"too long":                   strings.Repeat("a", 130) + ".pdf",
+		"a quote":                    `J2BL"OCK.pdf`,
+	} {
+		r.ws.delivered, r.ws.name = nil, ""
+		res := r.export(t, "bob", map[string]any{"markdown": "# x", "name": n})
+		if res["isError"] != true || r.ws.delivered != nil {
+			t.Errorf("%s: %q: %v", name, n, res)
+		}
+	}
+	for name, n := range map[string]string{"plain": "n.pdf", "with a dot": "v1.2 report.pdf", "CJK": "\u5b63\u5ea6\u62a5\u544a.pdf", "the longest": strings.Repeat("a", 116) + ".pdf"} {
+		r.ws.delivered, r.ws.name = nil, ""
+		if res := r.export(t, "bob", map[string]any{"markdown": "# x", "name": n}); res["isError"] != nil || r.ws.name != n {
+			t.Errorf("%s: %q delivered as %q: %v", name, n, r.ws.name, res)
+		}
 	}
 }

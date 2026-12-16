@@ -121,7 +121,7 @@ func TestFilesComeInAndGoOutByteForByte(t *testing.T) {
 	}
 	out := docx(t, "修订版")
 	f.files["idp-sbx-"+id+"/out/quote-v2.docx"] = out
-	r = callAs(t, ts, "bob", "sandbox_export_file", map[string]any{"workspaceId": id, "path": "out/quote-v2.docx", "target": ticket("acme", "bob", "write"), "name": "../报价单-修订.docx"})
+	r = callAs(t, ts, "bob", "sandbox_export_file", map[string]any{"workspaceId": id, "path": "out/quote-v2.docx", "target": ticket("acme", "bob", "write"), "name": "报价单-修订.docx"})
 	if r["isError"] != nil {
 		t.Fatalf("%v", r)
 	}
@@ -248,6 +248,11 @@ func TestAnExportNameTheFilterWouldChangeIsRefused(t *testing.T) {
 		"a name with a bidi override":          {"out/a.docx", "J2BL\u202eOCK.docx"},
 		"a derived name with a zero-width one": {"out/J2BL\u200bOCK.docx", ""},
 		"a derived name with a quote":          {`out/J2BL"OCK.docx`, ""},
+		"a name with a variation selector":     {"out/a.docx", "J2BL\uFE0FOCK.docx"},
+		"a name with a directory part":         {"out/a.docx", "../x.docx"},
+		"a name with a space at the end":       {"out/a.docx", "x.docx "},
+		"a name with a dot at the start":       {"out/a.docx", ".x.docx"},
+		"a name of 201 bytes":                  {"out/a.docx", strings.Repeat("a", 196) + ".docx"},
 	} {
 		r := deliver(c[0], c[1])
 		if r["isError"] != true || ws.delivered != nil {
@@ -255,7 +260,7 @@ func TestAnExportNameTheFilterWouldChangeIsRefused(t *testing.T) {
 		}
 	}
 	// a name the filter leaves alone is delivered as it is, a directory part cut off as before
-	if r := deliver("out/a.docx", "../报价单 (2).docx"); r["isError"] != nil || ws.name != "报价单 (2).docx" {
+	if r := deliver("out/a.docx", "报价单 (2).docx"); r["isError"] != nil || ws.name != "报价单 (2).docx" {
 		t.Fatalf("%v %q", r, ws.name)
 	}
 	if r := deliver("out/a.docx", ""); r["isError"] != nil || ws.name != "a.docx" {

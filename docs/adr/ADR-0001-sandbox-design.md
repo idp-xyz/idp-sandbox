@@ -272,3 +272,19 @@ HOST 在交付前按终名检查文件名。沙箱必须交付的就是被检查
 | SafeName 去 Cf | 去掉 | TestSafeNameTakesFormatCharactersOutLikeTheWorkspace、TestAnExportNameTheFilterWouldChangeIsRefused |
 | 过滤会改变则拒绝 | 不拒绝 | TestAnExportNameTheFilterWouldChangeIsRefused |
 | 派生名同样检查 | 不检查 | 同上 |
+
+## 交付的名字：只接受不被清理改变的名字（D42；决策人委托维护方决定；idp-host D253、D257 配套，修订 D41）
+
+HOST 现在算出最终交付的名字并总是显式传 `name`。沙箱只在自己的清理对它**什么也不改**时才接受，否则拒绝，这样被检查的名字与被交付的名字逐字节相同。
+
+- `files.NameUnchanged(name)`：`name != "" && SafeName(name) == name`。丢字符（含 U+FFFD 以外的所有不可保留字符）、目录部分、首尾空白、前导点、200 字节截断都算改变。`NameFilterChanges` 取消。没有给 `name` 时，由 `path` 的最后一段派生，同样要求不变。
+- `document_export`：仅当 `ExportName(name, ".pdf") == name`（不丢字符、扩展名已是 `.pdf`、不需截断，120 字节）才接受。拒绝的信息不带名字。原来的 `"name":"n"` 之类的测试改为 `"n.pdf"`。
+- 不显示的字符：`notShown` = Unicode `Cf ∪ Other_Default_Ignorable_Code_Point ∪ Variation_Selector`（变体选择符、U+034F、Hangul 填充符、蒙古文自由变体选择符、高棉固有元音也在内），`SafeName` 与 `ExportName` 同用；idp-workspace 的 `SafeName` 同改。
+
+测试：`TestEveryCharacterThatIsNotShownIsTakenOutOfAName`、`TestNameUnchangedIsTrueOnlyForANameTheCleaningLeavesAlone`、`TestAnExportNameTheFilterWouldChangeIsRefused`（加了变体选择符、目录部分、尾部空格、前导点、201 字节）、`TestADocumentExportNameThatExportNameWouldChangeIsRefused`。
+
+| 防御 | 移除 | 变红的测试 |
+|---|---|---|
+| 不显示字符是属性 | 回到只有 Cf | TestEveryCharacterThatIsNotShownIsTakenOutOfAName |
+| `sandbox_export_file` 只接受不变的名字 | 不检查 | TestAnExportNameTheFilterWouldChangeIsRefused |
+| `document_export` 只接受 `ExportName` 的结果 | 不检查 | TestADocumentExportNameThatExportNameWouldChangeIsRefused |

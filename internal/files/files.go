@@ -250,28 +250,29 @@ func Check(name string, data []byte) error {
 	return nil
 }
 
-// keepRune says whether a character may be in a delivered file's name: not a control character, not a line separator, not a format character (Unicode
-// category Cf: the zero-width and bidirectional controls, the soft hyphen, the byte order mark, the tag characters, which make a name read otherwise
-// than it is: idp-workspace's SafeName takes them out too, D41), and not one of / : * ? " < > |.
+// notShown says whether a character is not displayed in a name: every format character (Unicode category Cf: the zero-width and bidirectional
+// controls, the soft hyphen, the byte order mark, the tag characters), and the other default-ignorable ones that are not Cf: the variation selectors
+// (U+FE00-FE0F, U+E0100-E01EF, the Mongolian ones U+180B-180D, U+180F), the combining grapheme joiner U+034F, the Khmer inherent vowels U+17B4-17B5, the
+// Hangul fillers U+115F, U+1160, U+3164, U+FFA0. They are the Unicode properties, not a list: they make a name read otherwise than it is, and a word
+// spread by one is still the word (D253). idp-workspace's SafeName and idp-host's take out the same set.
+func notShown(r rune) bool {
+	return unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) || unicode.Is(unicode.Variation_Selector, r)
+}
+
+// keepRune says whether a character may be in a delivered file's name: not a control character, not a line separator, not one that is not shown, and not
+// one of / : * ? " < > |.
 func keepRune(r rune) bool {
-	return r >= 0x20 && r != 0x7f && !(r >= 0x80 && r < 0xa0) && r != 0x2028 && r != 0x2029 && !unicode.Is(unicode.Cf, r) && !strings.ContainsRune(`/:*?"<>|`, r)
+	return r >= 0x20 && r != 0x7f && !(r >= 0x80 && r < 0xa0) && r != 0x2028 && r != 0x2029 && !notShown(r) && !strings.ContainsRune(`/:*?"<>|`, r)
 }
 
 func baseOf(name string) string {
 	return path.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
 }
 
-// NameFilterChanges reports whether the character filter of SafeName takes a character out of the name (its last path element). A name the HOST
-// checked is delivered as it was checked or not at all: when the filter would change it, what the member would see is not what was checked, and the
-// delivery is refused, a name derived from the path included.
-func NameFilterChanges(name string) bool {
-	for _, r := range baseOf(name) {
-		if !keepRune(r) {
-			return true
-		}
-	}
-	return false
-}
+// NameUnchanged reports whether SafeName leaves a name exactly as it is: nothing dropped (the characters of keepRune, a directory part), nothing trimmed,
+// no leading dot, no cut at 200 bytes. A name the HOST checked is delivered as it was checked or not at all (D257): it passes the name it computed, and
+// the sandbox takes it only if its own cleaning changes nothing, so that what was checked is, byte for byte, what the member sees.
+func NameUnchanged(name string) bool { return name != "" && SafeName(name) == name }
 
 // SafeName keeps a delivered file's name to one path element of printable characters.
 func SafeName(name string) string {
@@ -304,7 +305,7 @@ var plainExtension = regexp.MustCompile(`^\.[A-Za-z0-9]{1,5}$`)
 
 // ExportName is the name of a file the sandbox makes for a member out of a model's words (document_export; platform
 // design delegated-delivery-and-export 6.5): one path element, without control characters, line separators or the
-// format characters that make a name read otherwise than it is: every character of the Unicode category Cf (bidi controls
+// format characters that make a name read otherwise than it is (notShown: every character of the Unicode category Cf and the other default-ignorable ones; Cf: bidi controls
 // U+202A-202E and U+2066-2069, zero-width U+200B-200F, U+FEFF, U+00AD, U+2061-2064, U+206A-206F, U+FFF9-FFFB, U+180E,
 // the tag characters, ...), and with the extension forced: the existing one is cut off, then ext (".pdf" or ".md") is added.
 // An extension is a dot and one to five letters or digits, so "v1.2 report" keeps its ".2 report". At most 120 bytes, never
@@ -314,7 +315,7 @@ func ExportName(name, ext string) string {
 	var b strings.Builder
 	for _, r := range name {
 		switch {
-		case r < 0x20, r == 0x7f, r >= 0x80 && r < 0xa0, r == 0x2028, r == 0x2029, unicode.Is(unicode.Cf, r),
+		case r < 0x20, r == 0x7f, r >= 0x80 && r < 0xa0, r == 0x2028, r == 0x2029, notShown(r),
 			r == utf8.RuneError, strings.ContainsRune(`/:*?"<>|`, r):
 			continue
 		}

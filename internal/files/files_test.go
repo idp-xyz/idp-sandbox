@@ -203,6 +203,45 @@ func TestExportNameStripsEveryFormatCharacter(t *testing.T) {
 	}
 }
 
+// D253: what is not shown is more than the Cf characters: the variation selectors, the combining grapheme joiner, the Hangul fillers, the Mongolian free
+// variation selectors and the Khmer inherent vowels are taken out of a name as the Cf ones are (the Unicode properties, not a list).
+func TestEveryCharacterThatIsNotShownIsTakenOutOfAName(t *testing.T) {
+	n := 0
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if !(unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) || unicode.Is(unicode.Variation_Selector, r)) {
+			continue
+		}
+		n++
+		if got := ExportName("a"+string(r)+"b", ".pdf"); got != "ab.pdf" {
+			t.Fatalf("ExportName keeps U+%04X: %q", r, got)
+		}
+		if got := SafeName("a" + string(r) + "b"); got != "ab" {
+			t.Fatalf("SafeName keeps U+%04X: %q", r, got)
+		}
+	}
+	for _, r := range []rune{0xFE0F, 0xE0100, 0x034F, 0x180B, 0x180F, 0x17B4, 0x17B5, 0x3164, 0x115F, 0x1160, 0xFFA0} {
+		if SafeName("a"+string(r)+"b") != "ab" {
+			t.Errorf("U+%04X is kept", r)
+		}
+	}
+	if n < 400 {
+		t.Errorf("only %d characters were looked at", n)
+	}
+}
+
+// D257: a name is accepted only if the sandbox's cleaning changes nothing at all in it.
+func TestNameUnchangedIsTrueOnlyForANameTheCleaningLeavesAlone(t *testing.T) {
+	for in, want := range map[string]bool{
+		"ok.docx": true, "\u62a5\u4ef7\u5355 (2).docx": true, "a b": true, strings.Repeat("a", 200): true,
+		"": false, " ok.docx": false, "ok.docx ": false, ".hidden": false, "../ok.docx": false, `a\b.docx`: false, "a/b": false, `J2BL"OCK`: false,
+		"J2BL\u200bOCK": false, "J2BL\uFE0FOCK": false, "a\u0000b": false, "a\uFFFDb": true, strings.Repeat("a", 201): false, ".": false, "..": false,
+	} {
+		if got := NameUnchanged(in); got != want {
+			t.Errorf("NameUnchanged(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
 // D41: the sandbox cleans a name as the Workspace does, format characters (Unicode Cf) included, and says when its cleaning of the characters changes the name.
 func TestSafeNameTakesFormatCharactersOutLikeTheWorkspace(t *testing.T) {
 	for in, want := range map[string]string{
@@ -215,14 +254,6 @@ func TestSafeNameTakesFormatCharactersOutLikeTheWorkspace(t *testing.T) {
 	} {
 		if got := SafeName(in); got != want {
 			t.Errorf("SafeName(%q) = %q, want %q", in, got, want)
-		}
-	}
-	for in, want := range map[string]bool{
-		"ok.docx": false, "报价单 (2).docx": false, "../ok.docx": false, `a\b\ok.docx`: false, " ok.docx ": false,
-		`J2BL"OCK.docx`: true, "J2BL\u200bOCK.docx": true, "a?b": true, "a\x00b": true, "x:y": true, "a\u202eb": true, "a|b": true,
-	} {
-		if got := NameFilterChanges(in); got != want {
-			t.Errorf("NameFilterChanges(%q) = %v, want %v", in, got, want)
 		}
 	}
 }

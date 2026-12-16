@@ -88,15 +88,16 @@ func transferTools(a *api, m *sandbox.Manager, fc *files.Client) []mcp.Tool {
 				if err := files.For(in.Target, "write", owner); err != nil {
 					return mcp.Result{Text: err.Error(), IsError: true}, detail + " ticket=refused"
 				}
-				// D41: the name the HOST checked is the name delivered, or nothing is: a name its filter would change, given or derived from the path, is refused
-				named := in.Name
-				if files.SafeName(named) == "" {
-					named = path.Base(in.Path)
+				// D41, D257: the name the HOST checked is the name delivered, or nothing is: HOST passes the final name, and it is taken only if the cleaning
+				// below changes nothing in it (a character, a directory part, a space, a dot, the cut at 200 bytes); with no name, the one derived from the
+				// path is held to the same rule
+				name := in.Name
+				if name == "" {
+					name = path.Base(in.Path)
 				}
-				if files.NameFilterChanges(named) {
-					return mcp.Result{Text: "the file name has characters that are not allowed in a name (control or invisible characters, or / : * ? \" < > |); give a name without them", IsError: true}, detail + " name=refused"
+				if !files.NameUnchanged(name) {
+					return mcp.Result{Text: "the file name is not one that can be delivered as it is (it has control or invisible characters, a directory part, / : * ? \" < > |, a space or a dot at an end, or is longer than 200 bytes); give a plain name", IsError: true}, detail + " name=refused"
 				}
-				name := files.SafeName(named)
 				data, err := m.GetBytes(ctx, owner, in.WorkspaceID, in.Path)
 				if err != nil {
 					return failure(err), detail

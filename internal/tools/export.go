@@ -65,7 +65,12 @@ func exportTool(a *api, m *sandbox.Manager, fc *files.Client) mcp.Tool {
 			case in.Markdown == "" || !utf8.ValidString(in.Markdown):
 				return exportFailure(codeInvalid, "markdown must be non-empty UTF-8 text"), detail
 			}
+			// D257: the name the HOST checked is the name delivered, or nothing is: HOST passes the name ExportName makes, and it is taken only if
+			// ExportName leaves it as it is (it drops characters, swaps the extension, trims and cuts at 120 bytes: nothing is left for it to do)
 			name := files.ExportName(in.Name, ext)
+			if name != in.Name {
+				return exportFailure(codeInvalid, "the file name is not the one the document will have (it must have no characters that are not shown or that a name cannot hold, the extension .pdf, and at most 120 bytes)"), detail + " name=refused"
+			}
 			data := []byte(in.Markdown)
 			{
 				res, err := m.RunExport(ctx, owner, data)
