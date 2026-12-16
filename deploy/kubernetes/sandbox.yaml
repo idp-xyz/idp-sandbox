@@ -79,8 +79,8 @@ spec:
               port: ops
             periodSeconds: 20
           resources:
-            requests: {cpu: 50m, memory: 64Mi}
-            limits: {cpu: "1", memory: 256Mi}
+            requests: {cpu: 50m, memory: 384Mi}
+            limits: {cpu: "1", memory: 768Mi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

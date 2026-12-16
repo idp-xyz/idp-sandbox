@@ -24,19 +24,19 @@ func checkEngine(t *testing.T) (*engine.Engine, string) {
 	t.Helper()
 	img := os.Getenv("IDP_SANDBOX_FILECHECK_IMAGE")
 	if img == "" {
-		t.Skip("IDP_SANDBOX_FILECHECK_IMAGE not set (bash deploy/filecheck/build.sh)")
+		skipOrFail(t, "IDP_SANDBOX_FILECHECK_IMAGE not set (bash deploy/filecheck/build.sh)")
 	}
 	shell := env("IDP_SANDBOX_SHELL_IMAGE", "ghcr.io/idp-xyz/mirror:public.ecr.aws__docker__library__alpine__3.22")
 	eng, err := engine.New(env("IDP_SANDBOX_DOCKER_HOST", "unix:///var/run/docker.sock"), shell)
 	if err != nil {
-		t.Skip(err)
+		skipOrFail(t, err.Error())
 	}
 	eng.Owner = "test-" + strings.ReplaceAll(t.Name(), "/", "-")
 	eng.Runtime = os.Getenv("IDP_SANDBOX_RUNTIME")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := eng.Ping(ctx); err != nil {
-		t.Skip("no container engine:", err)
+		skipOrFail(t, "no container engine: "+err.Error())
 	}
 	t.Cleanup(func() { _ = eng.Sweep(context.Background()) })
 	return eng, img
@@ -213,4 +213,14 @@ func TestTheExtractorIsBoundedInMemoryAndTime(t *testing.T) {
 	if r := run("x = bytearray(1 << 30); x[::4096] = b'a' * len(x[::4096])", 15*time.Second); !r.OOMKilled && !nested && !gvisor {
 		t.Errorf("a gigabyte under a limit of 128 MiB: %+v", r)
 	}
+}
+
+// skipOrFail is t.Skip where a missing image or daemon is the developer's business, and a failure in CI (CI=true), where nothing may be skipped
+// (v2 appendix 3, 5): a test that is skipped there proves nothing.
+func skipOrFail(t *testing.T, why string) {
+	t.Helper()
+	if os.Getenv("CI") == "true" {
+		t.Fatalf("skipped in CI: %s", why)
+	}
+	t.Skip(why)
 }

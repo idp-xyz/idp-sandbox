@@ -264,7 +264,7 @@ func TestACommitAfterDiscardOrEvictionIsGone(t *testing.T) {
 	// eviction
 	r = newRig(t, nil)
 	first := r.stage(t, bob, "web", "a.txt")
-	r.advance(61 * time.Second)
+	r.advance(91 * time.Second)
 	r.stage(t, bob, "web", "b.txt")
 	r.stage(t, bob, "web", "c.txt") // the third evicts the first
 	if _, err := r.commit(bob, "web", first); !errors.Is(err, ErrStageGone) {
@@ -337,7 +337,7 @@ func TestAStageYoungerThanTheCheckBudgetIsNeverEvicted(t *testing.T) {
 	a := r.stage(t, bob, "web", "a.txt")
 	r.advance(30 * time.Second)
 	b := r.stage(t, bob, "web", "b.txt")
-	r.advance(10 * time.Second) // a is 40 s old, b 10 s: both are younger than the 60 s HOST takes to check
+	r.advance(10 * time.Second) // a is 40 s old, b 10 s: both are younger than the 90 s a stage is safe for
 	if _, err := r.m.AdmitStage(bob, "web", true); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("a third stage while two are young: %v", err)
 	}
@@ -351,7 +351,7 @@ func TestAStageYoungerThanTheCheckBudgetIsNeverEvicted(t *testing.T) {
 	a = r.stage(t, bob, "web", "a.txt")
 	r.advance(10 * time.Second)
 	b = r.stage(t, bob, "web", "b.txt")
-	r.advance(55 * time.Second) // a is 65 s old, b 55 s
+	r.advance(85 * time.Second) // a is 95 s old, b 85 s
 	r.stage(t, bob, "web", "c.txt")
 	if _, err := r.commit(bob, "web", b); err != nil {
 		t.Errorf("the younger stage was evicted: %v", err)
@@ -592,8 +592,9 @@ func TestReapRemovesLeftoverCheckContainers(t *testing.T) {
 	r := newRig(t, nil)
 	r.m.Reap(context.Background())
 	r.m.ReapStages(context.Background())
-	if len(r.be.reaped) == 0 || r.be.reaped[0] != 40*time.Second {
-		t.Fatalf("the backend was asked to reap %v: want older than twice the check timeout (40 s)", r.be.reaped)
+	// a Job lives its 20 s and 30 s of grace and is waited for 15 s more: nothing younger than that is a leftover (v2 appendix 3, 10)
+	if len(r.be.reaped) == 0 || r.be.reaped[0] < 65*time.Second {
+		t.Fatalf("the backend was asked to reap %v: want older than 65 s", r.be.reaped)
 	}
 }
 
@@ -624,5 +625,115 @@ func TestStagedDeliveryIsOffByDefaultAndNeverOnTheIngestInstance(t *testing.T) {
 	off := DefaultConfig("p", "s")
 	if err := off.ValidateStaged("ingest"); err != nil {
 		t.Errorf("a switch that is off is no problem: %v", err)
+	}
+}
+
+// 附三.4: the structural check, which holds parts in memory, runs only with the member's place and one of the pool's
+func TestTheStructuralCheckRunsOnlyWithAPlace(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.MaxStagesPerOwner = 4; c.MaxStages = 16 })
+	gate := make(chan struct{})
+	in := make(chan struct{}, 1)
+	r.m.SetCheckRunner(func(ctx context.Context, e, s string, d []byte) ([]byte, error) {
+		in <- struct{}{}
+		<-gate
+		return okRunner(ctx, e, s, d)
+	})
+	first := make(chan error, 1)
+	go func() {
+		a, err := r.m.AdmitStage(bob, "web", true)
+		if err != nil {
+			first <- err
+			return
+		}
+		defer a.Release()
+		_, err = a.Check(context.Background(), "a.txt", body)
+		first <- err
+	}()
+	<-in
+	a, err := r.m.AdmitStage(bob, "web", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Release()
+	// a file the structural check refuses: with no place it is not looked at, it is told to wait
+	if _, err := a.Check(context.Background(), "a.txt", []byte("a\x00b")); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("a file was inspected without a place: %v", err)
+	}
+	close(gate)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 附三.14: a commit that runs is not reaped from under itself, even past its time
+func TestAStageBeingCommittedIsNotReaped(t *testing.T) {
+	r := newRig(t, nil)
+	s := r.stage(t, bob, "web", "a.txt")
+	in, out := make(chan struct{}), make(chan struct{})
+	slow := func(ctx context.Context, tg, n, mt string, d []byte) (files.File, error) {
+		close(in)
+		<-out
+		return r.put(ctx, tg, n, mt, d)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.m.Commit(context.Background(), CommitRequest{Owner: bob, Client: "web", Stage: s.Stage, SHA256: s.Result.SHA256, Name: s.Name, Target: ticket("acme", "bob", "write")}, slow)
+		done <- err
+	}()
+	<-in
+	r.advance(10 * time.Minute)
+	r.m.ReapStages(context.Background())
+	close(out)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if f, err := r.commit(bob, "web", s); err != nil || f.Ref != "file-out" {
+		t.Fatalf("the tombstone of the commit was reaped: %v", err)
+	}
+}
+
+// 附二.7: a deadline over the whole of the check is a verdict, check_timeout, and frees the place
+func TestADeadlineOverTheCheckIsACheckTimeout(t *testing.T) {
+	r := newRig(t, nil)
+	r.m.SetCheckRunner(func(ctx context.Context, _, _ string, _ []byte) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	a, err := r.m.AdmitStage(bob, "web", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Release()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	s, err := a.Check(ctx, "a.txt", body)
+	if err != nil || s.Result.Verdict != files.VerdictCheckTimout {
+		t.Fatalf("%v %+v", err, s.Result)
+	}
+	r.m.SetCheckRunner(okRunner)
+	a2, err := r.m.AdmitStage(bob, "web", true)
+	if err != nil {
+		t.Fatalf("the place was not freed: %v", err)
+	}
+	if _, err := a2.Check(context.Background(), "a.txt", body); err != nil {
+		t.Fatal(err)
+	}
+	a2.Release()
+}
+
+// 附二.9: a stage is safe from eviction for 90 s, the HOST's budget and what it takes to reach the commit
+func TestAStageIsSafeFromEvictionForNinetySeconds(t *testing.T) {
+	r := newRig(t, nil)
+	r.stage(t, bob, "web", "a.txt")
+	r.stage(t, bob, "web", "b.txt")
+	r.advance(80 * time.Second)
+	if _, err := r.m.AdmitStage(bob, "web", true); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("a stage 80 s old was evicted: %v", err)
+	}
+	r.advance(15 * time.Second)
+	if a, err := r.m.AdmitStage(bob, "web", true); err != nil {
+		t.Fatalf("a stage 95 s old was not: %v", err)
+	} else {
+		a.Release()
 	}
 }

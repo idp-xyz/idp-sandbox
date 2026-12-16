@@ -12,7 +12,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"idp-sandbox/internal/filecheck"
@@ -100,6 +99,8 @@ func (c Config) ValidateStaged(owner string) error {
 		return errors.New("IDP_SANDBOX_STAGED_DELIVERY needs IDP_SANDBOX_FILECHECK_IMAGE")
 	case c.MaxTransferBytes <= 0:
 		return errors.New("IDP_SANDBOX_STAGED_DELIVERY needs file transfers")
+	case c.CheckReapAge < c.CheckTimeout+45*time.Second:
+		return errors.New("an extractor is reaped no earlier than its time limit, the Job's grace (30 s) and the wait's 15 s")
 	case c.MaxStages < 1 || c.MaxStagesPerOwner < 1 || c.MaxChecks < 1 || c.StageTTL <= 0 || c.CheckBudget <= 0 || c.CheckTimeout <= 0:
 		return errors.New("the staging limits are not valid")
 	}
@@ -183,7 +184,7 @@ func (m *Manager) evictLocked(match func(*stage) bool) bool {
 func (m *Manager) reapStagesLocked() int {
 	now, n := m.now(), 0
 	for id, s := range m.stages {
-		if now.After(s.expires) {
+		if now.After(s.expires) && s.state != sCommitting { // a commit that is running is not reaped from under itself
 			delete(m.stages, id)
 			s.data = nil
 			n++
@@ -193,13 +194,13 @@ func (m *Manager) reapStagesLocked() int {
 }
 
 // ReapStages drops the stages and tombstones past their time, and asks the backend to remove the extractors a failed delete left behind (older
-// than twice the extractor's time limit). Run it every 30 seconds.
+// than Config.CheckReapAge: more than a Job lives, its time limit and grace, and a wait for it). Run it every 30 seconds.
 func (m *Manager) ReapStages(ctx context.Context) {
 	m.stageMu.Lock()
 	m.reapStagesLocked()
 	m.stageMu.Unlock()
 	if cb, ok := m.be.(CheckBackend); ok && m.cfg.StagedDelivery {
-		if n, err := cb.ReapChecks(ctx, 2*m.cfg.CheckTimeout); err != nil {
+		if n, err := cb.ReapChecks(ctx, m.cfg.CheckReapAge); err != nil {
 			m.log.Warn("reap of extractors", "err", err)
 		} else if n > 0 {
 			m.log.Info("removed extractors a failed delete left behind", "n", n)
@@ -294,13 +295,6 @@ func (m *Manager) acquireCheck(ctx context.Context) error {
 func (a *Admission) Check(ctx context.Context, name string, data []byte) (Staged, error) {
 	m := a.m
 	out := Staged{Stage: a.id, Name: name}
-	held, ref := files.CheckDelivery(name, data)
-	if ref != nil {
-		sum := sha256.Sum256(data)
-		out.Result = filecheck.Result{Verdict: ref.Verdict, Detail: filecheck.Detail(ref.Detail), SHA256: hex.EncodeToString(sum[:]), Size: len(data)}
-		a.Release()
-		return out, nil
-	}
 	m.stageMu.Lock()
 	if m.checking[a.owner] {
 		m.stageMu.Unlock()
@@ -312,8 +306,20 @@ func (a *Admission) Check(ctx context.Context, name string, data []byte) (Staged
 	if err := m.acquireCheck(ctx); err != nil {
 		return Staged{}, err
 	}
+	// the structural check holds the file's parts in memory as it reads them: it runs only with the member's place and one of the pool's
+	held, ref := files.CheckDelivery(name, data)
+	if ref != nil {
+		<-m.checks
+		sum := sha256.Sum256(data)
+		out.Result = filecheck.Result{Verdict: ref.Verdict, Detail: filecheck.Detail(ref.Detail), SHA256: hex.EncodeToString(sum[:]), Size: len(data)}
+		a.Release()
+		return out, nil
+	}
 	res := filecheck.Extract(ctx, m.checkRunner(), name, held)
 	<-m.checks
+	if !res.OK() && errors.Is(ctx.Err(), context.DeadlineExceeded) { // the staging deadline, not the extractor's own failure
+		res = filecheck.Result{Verdict: files.VerdictCheckTimout, Detail: "other", SHA256: res.SHA256, Size: res.Size}
+	}
 	out.Result = res
 	if !res.OK() {
 		a.Release()
@@ -412,5 +418,3 @@ func (m *Manager) Discard(owner, client, stageID string) {
 		s.data = nil
 	}
 }
-
-var _ = strings.TrimSpace

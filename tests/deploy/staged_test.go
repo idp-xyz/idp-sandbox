@@ -41,3 +41,24 @@ func TestTheRunsNamespaceHoldsTheConfigMapsOfTwoChecks(t *testing.T) {
 		t.Errorf("%d ConfigMaps are not enough for two checks and a transfer of 25 MiB", n)
 	}
 }
+
+// 附三.4 and RUNBOOK section 8: the service holds eight stages of 25 MiB, the input of two checks (twice over), and what each structural check keeps
+// (up to 48 MiB), so 256 MiB is not enough; the Deployment is given what the RUNBOOK says.
+func TestTheDeploymentHoldsTheHoldArea(t *testing.T) {
+	m := loadAll(t)
+	var mem string
+	for _, d := range m.byKind["Deployment"] {
+		if ns(d) == svcNS {
+			for _, c := range list(d, "spec", "template", "spec", "containers") {
+				mem = str(c, "resources", "limits", "memory")
+			}
+		}
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(mem, "Mi"))
+	if err != nil || !strings.HasSuffix(mem, "Mi") {
+		t.Fatalf("the memory limit is %q", mem)
+	}
+	if need := 8*25 + 2*2*25 + 2*48; n < need {
+		t.Errorf("a limit of %d Mi cannot hold the hold area and two checks (%d Mi)", n, need)
+	}
+}

@@ -49,6 +49,7 @@
 //	IDP_SANDBOX_FILECHECK_IMAGE the extractor's image (deploy/filecheck/build.sh)
 //	IDP_SANDBOX_CHECK_RUNTIME_CLASS  Kubernetes: RuntimeClass of the extractor's pods (gVisor); default IDP_SANDBOX_RUNTIME_CLASS
 //	IDP_SANDBOX_MAX_STAGES      files held between the check and the commit, in all (default 8); IDP_SANDBOX_MAX_STAGES_PER_CALLER per member (default 2)
+//	IDP_SANDBOX_STAGE_DEADLINE_S  the whole of one staging call (render, read, queue, check) in seconds (default 48; the HOST gives a call 60)
 //	IDP_SANDBOX_MAX_CHECKS      extractors at the same time (default 2; up to 4 more wait up to 5 seconds)
 package main
 
@@ -151,19 +152,20 @@ func main() {
 	cfg.DocumentExport = os.Getenv("IDP_SANDBOX_DOCUMENT_EXPORT") == "1"
 	cfg.MaxExports = int(envInt("IDP_SANDBOX_MAX_EXPORTS", int64(cfg.MaxExports)))
 	cfg.ExportsPerMinute = int(envInt("IDP_SANDBOX_EXPORTS_PER_MINUTE", int64(cfg.ExportsPerMinute)))
+	cfg.IdleTTL = time.Duration(envInt("IDP_SANDBOX_IDLE_MIN", int64(cfg.IdleTTL.Minutes()))) * time.Minute
+	cfg.MaxTransferBytes = envInt("IDP_SANDBOX_TRANSFER_MB", cfg.MaxTransferBytes>>20) << 20
+	if cfg.MaxTransferBytes > cfg.Limits.WorkspaceBytes {
+		fmt.Fprintln(os.Stderr, "IDP_SANDBOX_TRANSFER_MB is larger than the workspace (IDP_SANDBOX_WORKSPACE_MB)")
+		os.Exit(2)
+	}
 	cfg.StagedDelivery = os.Getenv("IDP_SANDBOX_STAGED_DELIVERY") == "1"
 	cfg.FilecheckImage = os.Getenv("IDP_SANDBOX_FILECHECK_IMAGE")
 	cfg.MaxStages = int(envInt("IDP_SANDBOX_MAX_STAGES", int64(cfg.MaxStages)))
 	cfg.MaxStagesPerOwner = int(envInt("IDP_SANDBOX_MAX_STAGES_PER_CALLER", int64(cfg.MaxStagesPerOwner)))
 	cfg.MaxChecks = int(envInt("IDP_SANDBOX_MAX_CHECKS", int64(cfg.MaxChecks)))
+	cfg.StageDeadline = time.Duration(envInt("IDP_SANDBOX_STAGE_DEADLINE_S", int64(cfg.StageDeadline.Seconds()))) * time.Second
 	if err := cfg.ValidateStaged(env("IDP_SANDBOX_OWNER", "default")); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
-	}
-	cfg.IdleTTL = time.Duration(envInt("IDP_SANDBOX_IDLE_MIN", int64(cfg.IdleTTL.Minutes()))) * time.Minute
-	cfg.MaxTransferBytes = envInt("IDP_SANDBOX_TRANSFER_MB", cfg.MaxTransferBytes>>20) << 20
-	if cfg.MaxTransferBytes > cfg.Limits.WorkspaceBytes {
-		fmt.Fprintln(os.Stderr, "IDP_SANDBOX_TRANSFER_MB is larger than the workspace (IDP_SANDBOX_WORKSPACE_MB)")
 		os.Exit(2)
 	}
 

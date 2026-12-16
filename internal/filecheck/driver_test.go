@@ -143,3 +143,31 @@ func TestRefusalDetailIsFromTheClosedList(t *testing.T) {
 		}
 	}
 }
+
+// 附三.12: "image" is the word for a png or a jpg and for nothing else; text and partial carry the text form
+func TestCheckedIsImageIfAndOnlyIfTheFileIsAPngOrAJpg(t *testing.T) {
+	s := drvSum(drvPlain)
+	img := []byte(`{"v":1,"sha256":"` + s + `","verdict":"ok","detail":"","checked":"image"}`)
+	txt := []byte(`{"v":1,"sha256":"` + s + `","verdict":"ok","detail":"","checked":"text","full":"a"}`)
+	part := []byte(`{"v":1,"sha256":"` + s + `","verdict":"ok","detail":"","checked":"partial"}`)
+	for name, c := range map[string]struct {
+		out []byte
+		ext string
+		ok  bool
+	}{
+		"an image for a png":     {img, "png", true},
+		"an image for a jpg":     {img, "jpg", true},
+		"an image for a jpeg":    {img, "jpeg", true},
+		"an image for a pdf":     {img, "pdf", false},
+		"an image for a txt":     {img, "txt", false},
+		"text for a png":         {txt, "png", false},
+		"text for a pdf":         {txt, "pdf", true},
+		"partial without a text": {part, "pdf", false},
+		"text for no extension":  {txt, "", true},
+	} {
+		_, err := ParseOutputFor(c.out, s, c.ext)
+		if (err == nil) != c.ok {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

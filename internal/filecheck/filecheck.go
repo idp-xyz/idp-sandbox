@@ -102,6 +102,12 @@ var extractorVerdicts = map[string]bool{files.VerdictOK: true, files.VerdictActi
 // ParseOutput reads the extractor's stdout strictly: one JSON object, no unknown field, valid UTF-8, a verdict of the closed list, the hash it
 // echoes equal to wantSHA, and a text form only with ok.
 func ParseOutput(stdout []byte, wantSHA string) (Result, error) {
+	return ParseOutputFor(stdout, wantSHA, "")
+}
+
+// ParseOutputFor is ParseOutput for a file of the extension ext ("" when not known): "image" is the extractor's word for a png or a jpg and for nothing
+// else, and a file that is not an image carries its text form (possibly empty) when it passes.
+func ParseOutputFor(stdout []byte, wantSHA, ext string) (Result, error) {
 	if len(stdout) > MaxOutput { // more than the extractor may write: the text is too much, whatever else it says
 		return Result{Verdict: files.VerdictTooLarge, Detail: "other"}, nil
 	}
@@ -131,13 +137,20 @@ func ParseOutput(stdout []byte, wantSHA string) (Result, error) {
 		default:
 			return Result{}, ErrBadOutput
 		}
+		isImage := ext == "png" || ext == "jpg" || ext == "jpeg"
+		if ext != "" && (r.Checked == "image") != isImage {
+			return Result{}, ErrBadOutput
+		}
 		if o.Full != nil {
 			if len(*o.Full) > MaxFull {
 				return Result{Verdict: files.VerdictTooLarge, Detail: "other", SHA256: o.SHA256}, nil
 			}
 			r.Full = *o.Full
 		}
-		if r.Checked == "image" && r.Full != "" {
+		if r.Checked == "image" && o.Full != nil {
+			return Result{}, ErrBadOutput
+		}
+		if r.Checked != "image" && o.Full == nil {
 			return Result{}, ErrBadOutput
 		}
 	} else if o.Full != nil || o.Checked != "" && o.Checked != "text" && o.Checked != "partial" && o.Checked != "image" {
@@ -179,7 +192,7 @@ func Extract(ctx context.Context, run Runner, name string, held []byte) Result {
 		res.Detail = "other"
 		return res
 	}
-	got, err := ParseOutput(out, res.SHA256)
+	got, err := ParseOutputFor(out, res.SHA256, ext)
 	if err != nil {
 		res.Verdict, res.Detail = files.VerdictCheckFailed, "other"
 		if errors.Is(err, ErrHash) {

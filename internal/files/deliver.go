@@ -6,10 +6,13 @@ package files
 // metadata, taken out before the bytes are hashed, so that what is checked, held and delivered is one sequence of bytes.
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
 	"encoding/xml"
+	"errors"
+	"hash"
 	"hash/crc32"
 	"io"
 	"path"
@@ -46,7 +49,7 @@ var GoDetails = []string{
 	"ooxml.no_content_types", "ooxml.no_main", "ooxml.main_type", "ooxml.rels",
 	"ooxml.macro", "ooxml.embedding", "ooxml.activex", "ooxml.addin", "ooxml.datasource", "ooxml.element",
 	"ooxml.rel.external", "ooxml.rel.absolute",
-	"ooxml.media.type", "ooxml.media.sniff", "ooxml.part.unknown", "ooxml.printer_size", "ooxml.nested",
+	"ooxml.media.type", "ooxml.media.sniff", "ooxml.content_type", "ooxml.part.unknown", "ooxml.printer_size", "ooxml.nested",
 	"pdf.eof", "pdf.trailing", "pdf.encrypted", "pdf.incremental", "pdf.xref", "pdf.linearized",
 	"png.layout", "png.crc", "png.trailing", "png.apng", "png.pixels", "png.empty",
 	"jpeg.layout", "jpeg.trailing", "jpeg.pixels",
@@ -131,9 +134,7 @@ func mismatch(data []byte, want string) *Refusal {
 // --- text (T2) ---
 
 func checkText(data []byte) *Refusal {
-	if k := kindOf(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))); k != "" {
-		return ref(VerdictNotAllowed, "type.mismatch")
-	}
+	// txt, csv and md are not sniffed by their first bytes (a text that begins MZ or GIF8 is text): valid UTF-8 without the banned controls is all
 	if bytes.HasPrefix(data, []byte{0xff, 0xfe}) || bytes.HasPrefix(data, []byte{0xfe, 0xff}) {
 		return ref(VerdictUnreadable, "text.utf16")
 	}
@@ -148,11 +149,21 @@ func checkText(data []byte) *Refusal {
 		return ref(VerdictUnreadable, "text.encoding")
 	}
 	for _, r := range string(data) {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || (r >= 0x80 && r < 0xa0) {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r' && r != '\f') || (r >= 0x80 && r < 0xa0) {
 			return ref(VerdictUnreadable, "text.control")
 		}
 	}
 	return nil
+}
+
+// zeros says whether b is nothing but 0 bytes (the padding some tools leave at the end of an image).
+func zeros(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // --- PNG (I1) ---
@@ -166,6 +177,9 @@ func stripPNG(data []byte) ([]byte, *Refusal) {
 	p, first, idat, ended := 8, true, false, false
 	for p < len(data) {
 		if ended {
+			if zeros(data[p:]) { // padding of 0 bytes: dropped
+				break
+			}
 			return nil, ref(VerdictUnreadable, "png.trailing")
 		}
 		if p+12 > len(data) {
@@ -234,7 +248,7 @@ func stripJPEG(data []byte) ([]byte, *Refusal) {
 		m := data[p+1]
 		switch {
 		case m == 0xd9: // EOI
-			if p+2 != len(data) {
+			if p+2 != len(data) && !zeros(data[p+2:]) {
 				return nil, ref(VerdictUnreadable, "jpeg.trailing")
 			}
 			if !sawSOF || !sawSOS {
@@ -364,7 +378,7 @@ func checkPDF(data []byte) *Refusal {
 		}
 		return nil
 	}
-	if sections != 1 || eofs != 1 || len(chain) != 1 || chain[0].hasPrv || rePrev.Match(data) {
+	if sections != 1 || eofs != 1 || len(chain) != 1 || chain[0].hasPrv {
 		return ref(VerdictUnreadable, "pdf.incremental")
 	}
 	return nil
@@ -621,10 +635,21 @@ type part struct {
 var xmlFlags = map[string]string{"mailmerge": "ooxml.datasource", "attachedtemplate": "ooxml.addin", "frameset": "ooxml.element", "ddelink": "ooxml.datasource", "olelink": "ooxml.datasource",
 	"datamashup": "ooxml.datasource", "webextension": "ooxml.addin", "webextensionref": "ooxml.addin"}
 
-// scanXML reads one XML part strictly: well formed, no DOCTYPE or ENTITY or processing instruction, UTF-8 or UTF-16, not deeper than xmlDepth.
-func scanXML(b []byte) (hits []string, r *Refusal) {
-	b = bytes.TrimPrefix(b, []byte("\xef\xbb\xbf"))
-	if len(b) >= 2 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff)) {
+// scanXML reads one XML part strictly, straight from the inflating stream: well formed, no DOCTYPE or ENTITY, no processing instruction but the
+// declaration and two Office writes (mso-application, mso-contentType), UTF-8 or UTF-16, not deeper than xmlDepth. A UTF-16 part is read into memory
+// to be turned into UTF-8 (they are rare, and the part limit holds).
+func scanXML(in io.Reader) (hits []string, r *Refusal) {
+	br := bufio.NewReaderSize(in, 32<<10)
+	head, _ := br.Peek(3)
+	if bytes.HasPrefix(head, []byte("\xef\xbb\xbf")) {
+		_, _ = br.Discard(3)
+	}
+	var rd io.Reader = br
+	if len(head) >= 2 && ((head[0] == 0xff && head[1] == 0xfe) || (head[0] == 0xfe && head[1] == 0xff)) {
+		b, err := io.ReadAll(br)
+		if err != nil {
+			return nil, ref(VerdictUnreadable, "zip.inflate")
+		}
 		le := b[0] == 0xff
 		u := make([]uint16, 0, len(b)/2)
 		for i := 2; i+1 < len(b); i += 2 {
@@ -634,9 +659,9 @@ func scanXML(b []byte) (hits []string, r *Refusal) {
 				u = append(u, binary.BigEndian.Uint16(b[i:]))
 			}
 		}
-		b = []byte(string(utf16.Decode(u)))
+		rd = strings.NewReader(string(utf16.Decode(u)))
 	}
-	d := xml.NewDecoder(bytes.NewReader(b))
+	d := xml.NewDecoder(rd)
 	d.Strict = true
 	d.CharsetReader = func(label string, in io.Reader) (io.Reader, error) {
 		if strings.EqualFold(label, "utf-16") {
@@ -663,6 +688,9 @@ func scanXML(b []byte) (hits []string, r *Refusal) {
 		case xml.Directive:
 			return nil, ref(VerdictUnreadable, "xml.doctype")
 		case xml.ProcInst:
+			if t.Target == "mso-application" || t.Target == "mso-contentType" { // what Office writes at the top of flat and SharePoint parts
+				break
+			}
 			if t.Target != "xml" || started {
 				return nil, ref(VerdictUnreadable, "xml.pi")
 			}
@@ -774,6 +802,46 @@ var denyRel = map[string]string{
 	"dialogsheet": "ooxml.macro", "customui": "ooxml.macro", "oleobjectbinary": "ooxml.embedding",
 }
 
+// partReader counts, limits and checksums what a part inflates to, and keeps its first bytes (and all of them when asked).
+type partReader struct {
+	r        io.Reader
+	h        hash.Hash32
+	got, lim int64
+	head     []byte
+	buf      *bytes.Buffer
+	over     bool
+}
+
+func (p *partReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.got += int64(n)
+		if p.got > p.lim {
+			p.over = true
+			return 0, errPartLimit
+		}
+		p.h.Write(b[:n])
+		if len(p.head) < 64 {
+			p.head = append(p.head, b[:min(n, 64-len(p.head))]...)
+		}
+		if p.buf != nil {
+			p.buf.Write(b[:n])
+		}
+	}
+	return n, err
+}
+
+var errPartLimit = errors.New("part limit")
+
+// keptMax bounds what one check keeps in memory of a package: the content types, the relationships, and embedded workbooks.
+const keptMax = 48 << 20
+
+func isEmbeddedWorkbook(l string) bool {
+	return strings.HasSuffix(l, ".xlsx") && (strings.Contains(l, "/embeddings/") || strings.HasPrefix(l, "embeddings/"))
+}
+
+// checkOOXML reads the package entry by entry, each one inflating through its checks as a stream: nothing of a part is kept but the few things the
+// package-level rules need (content types, relationships, an embedded workbook), within keptMax.
 func checkOOXML(ext string, data []byte, depth int) *Refusal {
 	if !bytes.HasPrefix(data, magicZip) {
 		return mismatch(data, "zip")
@@ -784,7 +852,7 @@ func checkOOXML(ext string, data []byte, depth int) *Refusal {
 	}
 	var parts []*part
 	byName := map[string]*part{}
-	var totalRead int64
+	var totalRead, kept int64
 	for _, z := range ents {
 		raw := data[z.start : z.start+int(z.csize)]
 		var rd io.Reader = bytes.NewReader(raw)
@@ -795,38 +863,34 @@ func checkOOXML(ext string, data []byte, depth int) *Refusal {
 		if limits.total-totalRead < lim {
 			lim = limits.total - totalRead
 		}
+		l := strings.ToLower(z.name)
 		isXML, isDir := isXMLName(z.name), strings.HasSuffix(z.name, "/")
-		keep := isXML || strings.HasSuffix(strings.ToLower(z.name), ".xlsx") || strings.EqualFold(z.name, "[Content_Types].xml")
-		var buf bytes.Buffer
-		var head []byte
-		h := crc32.NewIEEE()
-		var got int64
-		chunk := make([]byte, 32<<10)
-		for {
-			k, err := rd.Read(chunk)
-			if k > 0 {
-				got += int64(k)
-				if got > lim {
-					if got > limits.part {
-						return ref(VerdictTooLarge, "zip.part_size")
-					}
-					return ref(VerdictTooLarge, "zip.total_size")
-				}
-				h.Write(chunk[:k])
-				if len(head) < 64 {
-					head = append(head, chunk[:min(k, 64-len(head))]...)
-				}
-				if keep {
-					buf.Write(chunk[:k])
-				}
-			}
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return ref(VerdictUnreadable, "zip.inflate")
-			}
+		isVML := strings.HasSuffix(l, ".vml")
+		keep := strings.HasSuffix(l, ".rels") || l == "[content_types].xml" || isEmbeddedWorkbook(l) || isVML
+		pr := &partReader{r: rd, h: crc32.NewIEEE(), lim: lim}
+		if keep {
+			pr.buf = &bytes.Buffer{}
 		}
+		p := &part{name: z.name}
+		switch {
+		case isXML && !isVML && !isDir:
+			hits, r := scanXML(pr)
+			if r != nil && !pr.over {
+				return r
+			}
+			p.hits = hits
+		}
+		_, err := io.Copy(io.Discard, pr) // the rest of the part, for its size and checksum
+		if pr.over {
+			if pr.got > limits.part {
+				return ref(VerdictTooLarge, "zip.part_size")
+			}
+			return ref(VerdictTooLarge, "zip.total_size")
+		}
+		if err != nil {
+			return ref(VerdictUnreadable, "zip.inflate")
+		}
+		got := pr.got
 		totalRead += got
 		if isDir && got != 0 {
 			return ref(VerdictUnreadable, "zip.layout")
@@ -837,7 +901,7 @@ func checkOOXML(ext string, data []byte, depth int) *Refusal {
 			}
 			return ref(VerdictUnreadable, "zip.size")
 		}
-		if h.Sum32() != z.crc {
+		if pr.h.Sum32() != z.crc {
 			return ref(VerdictUnreadable, "zip.crc")
 		}
 		if z.csize > 0 && got > 1<<20 && got/int64(z.csize) > maxRatio {
@@ -846,27 +910,22 @@ func checkOOXML(ext string, data []byte, depth int) *Refusal {
 		if isDir {
 			continue
 		}
-		p := &part{name: z.name, head: head, size: int(got)}
-		if keep {
-			p.data = buf.Bytes()
-		}
-		switch {
-		case strings.HasSuffix(strings.ToLower(z.name), ".vml"):
-			if r := scanVML(p.data); r != nil {
-				return r
+		p.head, p.size = pr.head, int(got)
+		if isVML {
+			if kept += got; kept > keptMax {
+				return ref(VerdictTooLarge, "zip.total_size")
 			}
-		case isXML:
-			hits, r := scanXML(p.data)
-			if r != nil {
-				return r
+			if kr := scanVML(pr.buf.Bytes()); kr != nil {
+				return kr
 			}
-			p.hits = hits
-		}
-		if !strings.HasSuffix(strings.ToLower(z.name), ".rels") && !strings.EqualFold(z.name, "[Content_Types].xml") && !strings.HasSuffix(strings.ToLower(z.name), ".xlsx") {
-			p.data = nil
+		} else if pr.buf != nil {
+			if kept += got; kept > keptMax {
+				return ref(VerdictTooLarge, "zip.total_size")
+			}
+			p.data = pr.buf.Bytes()
 		}
 		parts = append(parts, p)
-		byName[strings.ToLower(z.name)] = p
+		byName[l] = p
 	}
 	return checkPackage(ext, parts, byName, depth)
 }
@@ -939,7 +998,7 @@ func checkPackage(ext string, parts []*part, byName map[string]*part, depth int)
 		case strings.Contains(l, "/externallinks/") || strings.HasPrefix(l, "xl/connections.") || strings.Contains(l, "/querytables/") || strings.HasPrefix(l, "xl/model/") || strings.Contains(l, "/model/item"):
 			return ref(VerdictActive, "ooxml.datasource")
 		}
-		if r, emb := checkMediaPart(p, l); r != nil {
+		if r, emb := checkMediaPart(p, l, typeOf(p.name)); r != nil {
 			return r
 		} else if emb {
 			continue // an embedding: allowed only as a chart's workbook, checked below
@@ -1019,9 +1078,20 @@ func referencedAsChartWorkbook(parts []*part, name string) bool {
 	return false
 }
 
-// checkMediaPart is O5: a part that is not XML is one of a short list, and its bytes are what its name says.
-func checkMediaPart(p *part, l string) (r *Refusal, embedded bool) {
+// xmlType says whether a content type is one of XML parts.
+func xmlType(ct string) bool {
+	t := strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
+	return strings.HasSuffix(t, "+xml") || t == "application/xml" || t == "text/xml" || t == "application/vnd.openxmlformats-officedocument.vmldrawing"
+}
+
+// checkMediaPart is O5, and the dispatch of every part by its content type and not by its path (v2 appendix 3, 1): a part whose type does not say
+// what its name says is refused, an XML part has an XML type, and a part that is not XML is one of a short list whose bytes are what its type says.
+func checkMediaPart(p *part, l, ct string) (r *Refusal, embedded bool) {
+	lct := strings.ToLower(ct)
 	if isXMLName(l) {
+		if !xmlType(ct) {
+			return ref(VerdictActive, "ooxml.content_type"), false
+		}
 		return nil, false
 	}
 	if strings.Contains(l, "/embeddings/") || strings.HasPrefix(l, "embeddings/") {
@@ -1032,12 +1102,28 @@ func checkMediaPart(p *part, l string) (r *Refusal, embedded bool) {
 		if !bytes.HasPrefix(p.head, magicPNG) {
 			return ref(VerdictActive, "ooxml.media.sniff"), false
 		}
+		if lct != "image/png" {
+			return ref(VerdictActive, "ooxml.content_type"), false
+		}
 	case ext == ".jpg" || ext == ".jpeg":
 		if !bytes.HasPrefix(p.head, magicJPG) {
 			return ref(VerdictActive, "ooxml.media.sniff"), false
 		}
+		if lct != "image/jpeg" {
+			return ref(VerdictActive, "ooxml.content_type"), false
+		}
 	case ext == ".odttf" || ext == ".fntdata":
+	case ext == ".ttf" || ext == ".otf" || ext == ".ttc": // an embedded font, by its bytes
+		h := p.head
+		if !(bytes.HasPrefix(h, []byte{0, 1, 0, 0}) || bytes.HasPrefix(h, []byte("OTTO")) || bytes.HasPrefix(h, []byte("true")) || bytes.HasPrefix(h, []byte("ttcf"))) {
+			return ref(VerdictActive, "ooxml.media.sniff"), false
+		}
 	case ext == ".bin" && strings.Contains(l, "printersettings"):
+		// printer settings are a device structure: the type says so, and it is not any file format or XML in disguise
+		h := bytes.TrimLeft(p.head, " \t\r\n")
+		if !strings.Contains(lct, "printersettings") || kindOf(p.head) != "" || bytes.HasPrefix(h, []byte("<")) || bytes.HasPrefix(h, []byte("\xef\xbb\xbf<")) {
+			return ref(VerdictActive, "ooxml.content_type"), false
+		}
 		if p.size > 64<<10 {
 			return ref(VerdictActive, "ooxml.printer_size"), false
 		}

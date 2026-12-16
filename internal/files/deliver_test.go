@@ -150,7 +150,7 @@ func TestPolyglotsAreRefused(t *testing.T) {
 	mustRefuse(t, "a.jpg", append(jpegCore(), z...), "")
 	mustRefuse(t, "a.docx", append([]byte("%PDF-1.4\n"), z...), "")
 	mustRefuse(t, "a.docx", minimalPDF(""), VerdictNotAllowed)
-	mustRefuse(t, "a.txt", minimalPDF(""), "")
+	mustOK(t, "a.txt", minimalPDF("")) // text is not sniffed by its first bytes (v2 appendix 3, 7): it is text, and is delivered as text
 	mustRefuse(t, "a.md", z, "")
 	mustRefuse(t, "a.csv", pngOf(ihdr(2, 2), idat(), pngChunk("IEND", nil)), "")
 	mustRefuse(t, "a.png", jpegCore(), "")
@@ -246,7 +246,7 @@ func TestOoxmlMediaIsSniffed(t *testing.T) {
 	png := pngOf(ihdr(2, 2), idat(), pngChunk("IEND", nil))
 	ok := pkg{kind: "docx", extra: []zent{{name: "word/media/image1.png", data: png}, {name: "word/media/image2.jpeg", data: jpegCore()},
 		{name: "docProps/thumbnail.jpeg", data: jpegCore()}, {name: "word/fonts/font1.odttf", data: []byte("fontbytes")},
-		{name: "word/printerSettings/printerSettings1.bin", data: []byte("ps")}}}
+		{name: "word/printerSettings/printerSettings1.bin", data: []byte("ps")}}, ctXML: printerType}
 	mustOK(t, "a.docx", ok.bytes())
 	emf := append([]byte{1, 0, 0, 0, 0x6c, 0, 0, 0}, make([]byte, 80)...)
 	for name, part := range map[string]zent{
@@ -262,7 +262,7 @@ func TestOoxmlMediaIsSniffed(t *testing.T) {
 		"a png with a different type in the name": {name: "word/media/image1.jpeg", data: png},
 	} {
 		t.Run(name, func(t *testing.T) {
-			p := pkg{kind: "docx", extra: []zent{part}}
+			p := pkg{kind: "docx", extra: []zent{part}, ctXML: printerType}
 			r := mustRefuse(t, "a.docx", p.bytes(), "")
 			if r.Verdict != VerdictActive && r.Verdict != VerdictNotAllowed {
 				t.Errorf("%v", r)
@@ -364,7 +364,7 @@ func TestPngMetadataIsStrippedAndAnythingOddIsRefused(t *testing.T) {
 	badCRC[len(badCRC)-20] ^= 0xff
 	for name, data := range map[string][]byte{
 		"a bad CRC":         badCRC,
-		"data after IEND":   append(append([]byte(nil), bad...), 0),
+		"data after IEND":   append(append([]byte(nil), bad...), 1),
 		"no IEND":           pngOf(ihdr(2, 2), idat()),
 		"IHDR not first":    pngOf(idat(), ihdr(2, 2), pngChunk("IEND", nil)),
 		"an APNG":           pngOf(ihdr(2, 2), pngChunk("acTL", make([]byte, 8)), idat(), pngChunk("IEND", nil)),
@@ -476,3 +476,5 @@ func TestGoRefusalDetailsAreFromTheClosedList(t *testing.T) {
 var _ = binary.BigEndian
 
 var detailShape = regexp.MustCompile(`^(type|zip|xml|ooxml|pdf|png|jpeg|text)\.[a-z_.0-9]+$`)
+
+const printerType = `<Override PartName="/word/printerSettings/printerSettings1.bin" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.printerSettings"/>`

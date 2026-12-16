@@ -38,14 +38,14 @@ func setup(t *testing.T, tweak func(*sandbox.Config)) *sandbox.Manager {
 	py := env("IDP_SANDBOX_PYTHON_IMAGE", "ghcr.io/idp-xyz/mirror:public.ecr.aws__docker__library__python__3.12-slim")
 	eng, err := engine.New(env("IDP_SANDBOX_DOCKER_HOST", "unix:///var/run/docker.sock"), shell)
 	if err != nil {
-		t.Skip(err)
+		skipOrFail(t, err.Error())
 	}
 	eng.Owner = "test-" + t.Name()
 	eng.Runtime = os.Getenv("IDP_SANDBOX_RUNTIME") // runsc: every run and file operation under gVisor
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := eng.Ping(ctx); err != nil {
-		t.Skip("no container engine:", err)
+		skipOrFail(t, "no container engine: "+err.Error())
 	}
 	cfg := sandbox.DefaultConfig(py, shell)
 	cfg.Limits.Timeout = 8 * time.Second

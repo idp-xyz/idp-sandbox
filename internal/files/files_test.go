@@ -257,3 +257,38 @@ func TestSafeNameTakesFormatCharactersOutLikeTheWorkspace(t *testing.T) {
 		}
 	}
 }
+
+// 附三.11: what the Workspace answered that is not a refusal of 4xx is not known to have failed: the file may have been taken
+func TestADeliveryThatMayHaveBeenTakenIsNotAFailure(t *testing.T) {
+	for name, tc := range map[string]struct {
+		code    int
+		body    string
+		unknown bool
+	}{
+		"a 502":               {502, "bad gateway", true},
+		"a 500":               {500, `{"error":{"message":"x"}}`, true},
+		"a 200 with junk":     {200, "<html>", true},
+		"a 200 without a ref": {200, `{"name":"a"}`, true},
+		"a 400":               {400, `{"error":{"message":"no"}}`, false},
+		"a 409":               {409, `{"error":{"message":"gone"}}`, false},
+		"a 403":               {403, "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.code)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			_, err := NewClient(srv.URL, 1<<20).Put(context.Background(), Ticket("a", "b", "write"), "x.txt", "text/plain", []byte("x"))
+			if err == nil || errors.Is(err, ErrNoAnswer) != tc.unknown {
+				t.Fatalf("%v", err)
+			}
+		})
+	}
+	// and a connection that fails
+	srv := httptest.NewServer(nil)
+	srv.Close()
+	if _, err := NewClient(srv.URL, 1<<20).Put(context.Background(), Ticket("a", "b", "write"), "x.txt", "text/plain", []byte("x")); !errors.Is(err, ErrNoAnswer) {
+		t.Fatalf("%v", err)
+	}
+}

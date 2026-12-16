@@ -135,12 +135,16 @@ func (c *Client) Put(ctx context.Context, ticket, name, mediaType string, data [
 		return File{}, fmt.Errorf("%w: %v", ErrNoAnswer, err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 500 { // the Workspace failed on its side: the file may have been taken
+		return File{}, fmt.Errorf("%w: HTTP %d", ErrNoAnswer, resp.StatusCode)
+	}
 	if err := status(resp); err != nil {
 		return File{}, err
 	}
 	var f File
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&f); err != nil || f.Ref == "" {
-		return File{}, errors.New("the Workspace's answer has no file reference")
+		// a 2xx whose body is not the file's record: it was taken, and what it is called is not known
+		return File{}, fmt.Errorf("%w: the answer has no file reference", ErrNoAnswer)
 	}
 	return f, nil
 }

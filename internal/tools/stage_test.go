@@ -3,11 +3,14 @@ package tools
 import (
 	"archive/zip"
 	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -507,3 +510,111 @@ func TestARefusalDetailInTheResultIsOfTheClosedList(t *testing.T) {
 		}
 	}
 }
+
+// 附二.7: the whole of a staging call has a deadline, inside the 60 s the HOST gives it; past it the answer is the verdict check_timeout
+func TestAStagingCallHasADeadlineOfItsOwn(t *testing.T) {
+	r := stagedRig(t, func(c *sandbox.Config) { c.StageDeadline = 150 * time.Millisecond })
+	r.m.SetCheckRunner(func(ctx context.Context, _, _ string, _ []byte) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	id := r.workspace(t, "bob")
+	r.put(id, "a.txt", []byte("x"))
+	t0 := time.Now()
+	res := r.stageFile(t, "bob", id, "a.txt", "a.txt", nil)
+	if time.Since(t0) > 3*time.Second {
+		t.Fatalf("the call took %v", time.Since(t0))
+	}
+	if res["isError"] == true {
+		t.Fatalf("%v", res)
+	}
+	sd := staged(t, res)
+	if sd["verdict"] != "check_timeout" || sd["forms"] != nil {
+		t.Fatalf("%v", sd)
+	}
+	// the document export too: a render that outlives the deadline
+	r.be.run = func(s sandbox.RunSpec, b *expBE) (sandbox.RunResult, error) {
+		time.Sleep(400 * time.Millisecond)
+		return sandbox.RunResult{}, context.DeadlineExceeded
+	}
+	res = callAs(t, r.ts, "bob", "document_export", map[string]any{"markdown": "x", "name": "n.pdf", "target": "output"})
+	if staged(t, res)["verdict"] != "check_timeout" {
+		t.Fatalf("%v", res)
+	}
+}
+
+// 附二.4: the real staging results, as a golden for the HOST's contract test: text that passes, an image, a refused content, a text too large
+func TestTheStageResultsGolden(t *testing.T) {
+	r := stagedRig(t, nil)
+	id := r.workspace(t, "bob")
+	png := []byte("\x89PNG\r\n\x1a\n")
+	png = append(png, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0)
+	png = append(png, crcBytes("IHDR", png[16:29])...)
+	z := bytes.NewBuffer(nil)
+	zw := zlibW(z)
+	_, _ = zw.Write([]byte{0, 1, 2, 3})
+	_ = zw.Close()
+	png = append(png, chunk("IDAT", z.Bytes())...)
+	png = append(png, chunk("IEND", nil)...)
+	type c struct {
+		name, file string
+		data       []byte
+		runner     func(s string) string
+	}
+	okText := func(s string) string {
+		return `{"v":1,"sha256":"` + s + `","verdict":"ok","detail":"","checked":"text","full":"季度报告\x1e第一段\x1e第二段"}`
+	}
+	cases := []c{
+		{"ok_text", "report.txt", []byte("季度报告\n第一段\n第二段\n"), func(s string) string { return strings.Replace(okText(s), `\x1e`, `\u001e`, -1) }},
+		{"ok_image", "chart.png", png, func(s string) string {
+			return `{"v":1,"sha256":"` + s + `","verdict":"ok","detail":"","checked":"image"}`
+		}},
+		{"refused_content", "report.docx", validDocx(t, map[string]string{"word/vbaProject.bin": "x"}), nil},
+		{"too_large", "big.txt", []byte("a\n"), func(s string) string {
+			return `{"v":1,"sha256":"` + s + `","verdict":"ok","detail":"","checked":"text","full":"` + strings.Repeat("<", 4<<20) + `"}`
+		}},
+	}
+	var out []map[string]any
+	for _, k := range cases {
+		k := k
+		r.m.SetCheckRunner(func(_ context.Context, _, s string, _ []byte) ([]byte, error) { return []byte(k.runner(s)), nil })
+		if k.runner == nil {
+			r.m.SetCheckRunner(func(_ context.Context, _, _ string, _ []byte) ([]byte, error) {
+				t.Fatal("the extractor ran")
+				return nil, nil
+			})
+		}
+		r.put(id, k.file, k.data)
+		res := r.stageFile(t, "bob", id, k.file, k.file, nil)
+		sd := staged(t, res)
+		realStage := sd["stage"].(string)
+		sd["stage"] = strings.Repeat("0", 32) // the id is random: the golden has a fixed one of the right shape
+		out = append(out, map[string]any{"name": k.name, "isError": res["isError"] == true, "text": textOf(res), "structuredContent": map[string]any{"stagedDelivery": sd}})
+		r.m.Discard("acme/bob", "", realStage)
+	}
+	got, _ := json.MarshalIndent(map[string]any{"results": out}, "", "  ")
+	got = append(got, '\n')
+	const golden = "../../tests/corpus/stage_results.json"
+	if os.Getenv("IDP_UPDATE_GOLDEN") == "1" {
+		_ = os.WriteFile(golden, got, 0o644)
+	}
+	want, err := os.ReadFile(golden)
+	if err != nil || string(want) != string(got) {
+		t.Fatalf("the stage results differ from %s (IDP_UPDATE_GOLDEN=1 rewrites it):\n%s", golden, got)
+	}
+}
+
+func crcBytes(typ string, body []byte) []byte {
+	h := crc32.ChecksumIEEE(append([]byte(typ), body...))
+	return []byte{byte(h >> 24), byte(h >> 16), byte(h >> 8), byte(h)}
+}
+
+func chunk(typ string, body []byte) []byte {
+	n := len(body)
+	b := []byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}
+	b = append(b, typ...)
+	b = append(b, body...)
+	return append(b, crcBytes(typ, body)...)
+}
+
+func zlibW(w io.Writer) *zlib.Writer { return zlib.NewWriter(w) }

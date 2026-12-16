@@ -13,7 +13,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"idp-sandbox/internal/filecheck"
 	"idp-sandbox/internal/files"
 	"idp-sandbox/internal/mcp"
 	"idp-sandbox/internal/sandbox"
@@ -34,7 +33,7 @@ const maxEncoded = 6 << 20
 // StagedDelivery is what a staging tool answers with, in structuredContent.stagedDelivery (contract idp.telos.host 1.18.0, $defs/StagedDelivery).
 type StagedDelivery struct {
 	Stage     string       `json:"stage"`
-	SHA256    string       `json:"sha256"`
+	SHA256    string       `json:"sha256,omitempty"` // always filled in by this service; omitted, not empty, if it ever were not
 	Name      string       `json:"name"`
 	Size      int          `json:"size"`
 	MediaType string       `json:"mediaType,omitempty"`
@@ -55,16 +54,33 @@ func stagedTools(a *api, m *sandbox.Manager, fc *files.Client, tools []mcp.Tool)
 		case "sandbox_export_file":
 			tools[i].Description += " The file is checked first, and delivered only after the checks pass: a file that can run something or reach out when it is opened, or that cannot be read, is not delivered."
 			tools[i].Call = a.wrap("sandbox_export_file", func(ctx context.Context, owner string, args map[string]json.RawMessage) (mcp.Result, string) {
-				return a.stageExportFile(ctx, m, owner, args)
+				return a.withStageDeadline(ctx, m, func(ctx context.Context) (mcp.Result, string) { return a.stageExportFile(ctx, m, owner, args) })
 			})
 		case "document_export":
 			tools[i].Description += " The PDF is checked first, and delivered only after the checks pass."
 			tools[i].Call = a.wrap("document_export", func(ctx context.Context, owner string, args map[string]json.RawMessage) (mcp.Result, string) {
-				return a.stageDocumentExport(ctx, m, owner, args)
+				return a.withStageDeadline(ctx, m, func(ctx context.Context) (mcp.Result, string) { return a.stageDocumentExport(ctx, m, owner, args) })
 			})
 		}
 	}
 	return append(tools, commitTool(a, m, fc), discardTool(a, m))
+}
+
+// withStageDeadline gives the whole of a staging call (the render, the read, the queue and the check) one deadline, 48 s by default, inside the 60 s the
+// HOST gives a call. A call that ends in failure when the deadline has passed answers check_timeout as a verdict, which the HOST counts as transient.
+func (a *api) withStageDeadline(ctx context.Context, m *sandbox.Manager, f func(context.Context) (mcp.Result, string)) (mcp.Result, string) {
+	d := m.Config().StageDeadline
+	if d <= 0 {
+		return f(ctx)
+	}
+	dctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	res, detail := f(dctx)
+	if res.IsError && errors.Is(dctx.Err(), context.DeadlineExceeded) {
+		sd := StagedDelivery{Verdict: files.VerdictCheckTimout, Detail: "other"}
+		return mcp.Result{Text: "the file was not accepted: " + sd.Verdict, Structured: map[string]any{"stagedDelivery": sd}}, detail + " verdict=check_timeout"
+	}
+	return res, detail
 }
 
 // stagedTarget is what a staging tool's target must be: the literal output. A value that has the shape of a ticket is an older HOST's, which would
@@ -250,5 +266,3 @@ func discardTool(a *api, m *sandbox.Manager) mcp.Tool {
 			return mcp.Result{Text: "discarded"}, "stage=" + short(in.Stage)
 		})}
 }
-
-var _ = filecheck.MaxFull

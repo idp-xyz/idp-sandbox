@@ -71,7 +71,10 @@ type Config struct {
 	// how long a stage lives, how long one is safe from eviction (HOST's check budget), and the extractor's time and memory.
 	MaxStages, MaxStagesPerOwner, MaxChecks, CheckQueue int
 	CheckQueueWait, StageTTL, CheckBudget, CheckTimeout time.Duration
-	CheckMemoryBytes                                    int64
+	// CheckReapAge: an extractor older than this is a leftover (a Job lives its limit and grace, 20+30 s, and is waited for 15 s more); StageDeadline is the
+	// whole of one staging call, the render, the read and the check together (HOST gives a call 60 s).
+	CheckReapAge, StageDeadline time.Duration
+	CheckMemoryBytes            int64
 }
 
 // DefaultConfig is conservative: 256 MiB, one CPU, 64 processes, 20 s, 64 KiB of output, 64 MiB workspace.
@@ -90,7 +93,7 @@ func DefaultConfig(pythonImage, shellImage string) Config {
 		MaxWorkspaces: 64, MaxPerOwner: 8, RequireOwner: true, MaxConcurrent: 8, IdleTTL: 30 * time.Minute, MaxLifetime: 4 * time.Hour,
 		MaxCodeBytes: 256 << 10, MaxFileBytes: 1 << 20, MaxTransferBytes: 25 << 20, Namespace: "idp-sbx-",
 		MaxExports: 4, ExportsPerMinute: 6,
-		MaxStages: 8, MaxStagesPerOwner: 2, MaxChecks: 2, CheckQueue: 4, CheckQueueWait: 5 * time.Second, StageTTL: 5 * time.Minute, CheckBudget: 60 * time.Second,
+		MaxStages: 8, MaxStagesPerOwner: 2, MaxChecks: 2, CheckQueue: 4, CheckQueueWait: 5 * time.Second, StageTTL: 5 * time.Minute, CheckBudget: 90 * time.Second, CheckReapAge: 2 * time.Minute, StageDeadline: 48 * time.Second,
 		CheckTimeout: 20 * time.Second, CheckMemoryBytes: 512 << 20,
 	}
 }
