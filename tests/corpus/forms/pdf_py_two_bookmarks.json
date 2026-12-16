@@ -1,0 +1,15 @@
+{
+ "case": "pdf_py_two_bookmarks",
+ "name": "pdf_py_two_bookmarks.pdf",
+ "checked": "text",
+ "segments": [
+  "Two bookmarks",
+  "pypdf",
+  "pypdf",
+  "Chapter one",
+  "Chapter two",
+  "Chapter 1",
+  "Chapter 2",
+  "Chapter 3"
+ ]
+}

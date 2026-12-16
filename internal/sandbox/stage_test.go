@@ -610,10 +610,11 @@ func TestStagedDeliveryIsOffByDefaultAndNeverOnTheIngestInstance(t *testing.T) {
 		owner string
 		bad   bool
 	}{
-		"ok":                  {func(c *Config) { c.FilecheckImage = "img" }, "default", false},
-		"no image":            {func(c *Config) {}, "default", true},
-		"the ingest instance": {func(c *Config) { c.FilecheckImage = "img" }, "ingest", true},
-		"no transfers":        {func(c *Config) { c.FilecheckImage = "img"; c.MaxTransferBytes = 0 }, "default", true},
+		"ok":                                  {func(c *Config) { c.FilecheckImage = "img" }, "default", false},
+		"no image":                            {func(c *Config) {}, "default", true},
+		"the ingest instance":                 {func(c *Config) { c.FilecheckImage = "img" }, "ingest", true},
+		"no transfers":                        {func(c *Config) { c.FilecheckImage = "img"; c.MaxTransferBytes = 0 }, "default", true},
+		"a reap age shorter than a Job lives": {func(c *Config) { c.FilecheckImage = "img"; c.CheckReapAge = 40 * time.Second }, "default", true},
 	} {
 		x := cfg
 		c.tweak(&x)

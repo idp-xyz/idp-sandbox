@@ -1,0 +1,10 @@
+{
+ "case": "pdf_py_link",
+ "name": "pdf_py_link.pdf",
+ "checked": "text",
+ "segments": [
+  "pypdf",
+  "https://example.com/doc",
+  "Links 1"
+ ]
+}

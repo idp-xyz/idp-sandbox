@@ -1,0 +1,27 @@
+{
+ "case": "xlsx_op_comments_validation",
+ "name": "xlsx_op_comments_validation.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet",
+  "税率",
+  "财务部",
+  "批注与校验",
+  "财务部",
+  "审核人",
+  "请核对这个数字。",
+  "金额表",
+  "金额表",
+  "名称",
+  "金额",
+  "数量",
+  "名称",
+  "金额",
+  "甲",
+  "乙",
+  "错误",
+  "超出范围",
+  "提示标题",
+  "请输入 1 到 10"
+ ]
+}

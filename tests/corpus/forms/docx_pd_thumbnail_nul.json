@@ -1,0 +1,20 @@
+{
+ "case": "docx_pd_thumbnail_nul",
+ "name": "docx_pd_thumbnail_nul.docx",
+ "checked": "text",
+ "segments": [
+  "带缩略图的文档，缩略图后面补了 0 字节（在 Mac 上写出的文件）。",
+  "缩略图",
+  "办公助手",
+  "办公助手",
+  "%1.",
+  "%1.",
+  "%1.",
+  "%1.",
+  "",
+  "",
+  "",
+  "%1.",
+  ""
+ ]
+}

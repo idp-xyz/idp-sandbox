@@ -1,0 +1,21 @@
+{
+ "case": "pdf_mpl_scatter_type3",
+ "name": "pdf_mpl_scatter_type3.pdf",
+ "checked": "text",
+ "segments": [
+  "Chart scatter",
+  "matplotlib",
+  "Matplotlib v3.11.2, https://matplotlib.org",
+  "Matplotlib pdf backend v3.11.2",
+  "25",
+  "20",
+  "15",
+  "10",
+  "5",
+  "2",
+  "4",
+  "6",
+  "8",
+  "x"
+ ]
+}

@@ -25,11 +25,15 @@ jobs:
           go-version: '1.26'
       - name: Known vulnerabilities in the dependencies and the standard library (govulncheck)
         run: go install golang.org/x/vuln/cmd/govulncheck@latest && "$(go env GOPATH)/bin/govulncheck" ./...
-      - name: Format, vet, unit tests
-        run: make test
       - name: Runtime images
         run: make images
-      - name: Isolation tests on real containers (network, fork bomb, memory, disk, symlinks, escapes)
+      # The Python half of the delivery check and the isolation tests are part of the tests: CI=true (set by Actions) turns every skip of them
+      # into a failure, so that an image or a wheel that is missing fails the build instead of passing it (delivered-files-design-v2.md appendix 3, 5).
+      - name: The extractor's image (pypdf by its SHA-256) and the test-only image that makes the corpus with the real tools (by hashes)
+        run: make filecheck-image corpusgen-image
+      - name: Format, vet, unit tests (the extractor, the attack tests and the corpus run, none skipped)
+        run: make test-ci
+      - name: Isolation tests on real containers (network, fork bomb, memory, disk, symlinks, escapes, the extractor)
         run: make test-integration
       - name: Image builds
         run: bash deploy/build.sh idp-sandbox:ci

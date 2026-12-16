@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"idp-sandbox/internal/files"
@@ -166,6 +167,7 @@ func (a *api) stageDocumentExport(ctx context.Context, m *sandbox.Manager, owner
 
 // stagedResult checks the bytes, keeps them as a stage when they pass, and builds the answer. A refused file is a verdict, not a failure of the tool.
 func (a *api) stagedResult(ctx context.Context, adm *sandbox.Admission, name string, data []byte, detail string) (mcp.Result, string) {
+	began := time.Now()
 	st, err := adm.Check(ctx, name, data)
 	if err != nil {
 		if !errors.Is(err, sandbox.ErrCapacity) {
@@ -187,6 +189,9 @@ func (a *api) stagedResult(ctx context.Context, adm *sandbox.Admission, name str
 			sd.Verdict, sd.Detail, sd.Forms, sd.Checked = files.VerdictTooLarge, "other", nil, ""
 		}
 	}
+	// the line and the count the platform's run reads (RUNBOOK section 8): the verdict, its detail word, what was checked, the size and the time; never a name or text
+	a.log.Info("check", "verdict", sd.Verdict, "detail", sd.Detail, "checked", sd.Checked, "size", sd.Size, "ms", time.Since(began).Milliseconds())
+	a.met.Observe("check", sd.Verdict, time.Since(began))
 	detail += " verdict=" + sd.Verdict + " sha256=" + short(sd.SHA256)
 	if sd.Verdict != files.VerdictOK {
 		return mcp.Result{Text: "the file was not accepted: " + sd.Verdict, Structured: map[string]any{"stagedDelivery": sd}}, detail

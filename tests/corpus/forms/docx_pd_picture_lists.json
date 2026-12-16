@@ -1,0 +1,27 @@
+{
+ "case": "docx_pd_picture_lists",
+ "name": "docx_pd_picture_lists.docx",
+ "checked": "text",
+ "segments": [
+  "要点一",
+  "要点二",
+  "步骤一",
+  "步骤二",
+  "Picture 1",
+  "image.png",
+  "第二页的段落。",
+  "图片与列表",
+  "办公助手",
+  "办公助手",
+  "%1.",
+  "%1.",
+  "%1.",
+  "%1.",
+  "",
+  "",
+  "",
+  "%1.",
+  "",
+  "示例图"
+ ]
+}

@@ -1,0 +1,19 @@
+{
+ "case": "xlsx_op_concat_formula",
+ "name": "xlsx_op_concat_formula.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet",
+  "财务部",
+  "连接公式",
+  "财务部",
+  "项目",
+  "合计：",
+  "共",
+  "项",
+  "0.00",
+  "元",
+  "项目",
+  "无"
+ ]
+}

@@ -1,0 +1,19 @@
+{
+ "case": "pdf_mpl_pie_type3",
+ "name": "pdf_mpl_pie_type3.pdf",
+ "checked": "text",
+ "segments": [
+  "Chart pie",
+  "matplotlib",
+  "Matplotlib v3.11.2, https://matplotlib.org",
+  "Matplotlib pdf backend v3.11.2",
+  "a",
+  "40.0%",
+  "30.0%",
+  "10.0%",
+  "b",
+  "d",
+  "20.0%",
+  "c"
+ ]
+}

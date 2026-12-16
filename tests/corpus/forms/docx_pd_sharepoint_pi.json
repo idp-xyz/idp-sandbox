@@ -1,0 +1,23 @@
+{
+ "case": "docx_pd_sharepoint_pi",
+ "name": "docx_pd_sharepoint_pi.docx",
+ "checked": "text",
+ "segments": [
+  "文档库里的文档带一个 SharePoint 的自定义 XML 部件。",
+  "DocumentLibraryForm",
+  "DocumentLibraryForm",
+  "DocumentLibraryForm",
+  "共享库",
+  "办公助手",
+  "办公助手",
+  "%1.",
+  "%1.",
+  "%1.",
+  "%1.",
+  "",
+  "",
+  "",
+  "%1.",
+  ""
+ ]
+}

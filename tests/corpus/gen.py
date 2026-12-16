@@ -46,9 +46,20 @@ MAIN = {
 
 
 def zipped(parts):
+    """the package as a zip; a part of a kind a producer declares by content type gets the override a producer writes for it (infer_ct)"""
+    parts = list(parts)
+    names = [n for n, _ in parts]
+    fixed = []
+    for name, body in parts:
+        if name == "[Content_Types].xml":
+            text = body if isinstance(body, str) else body.decode("utf-8")
+            more = "".join('<Override PartName="/%s" ContentType="%s"/>' % (n, infer_ct(n)) for n in names
+                           if infer_ct(n) and ('PartName="/%s"' % n) not in text)
+            body = text.replace("</Types>", more + "</Types>")
+        fixed.append((name, body))
     b = io.BytesIO()
     with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
-        for name, body in parts:
+        for name, body in fixed:
             zi = zipfile.ZipInfo(name, (2026, 12, 16, 8, 30, 0))
             zi.compress_type = zipfile.ZIP_DEFLATED
             z.writestr(zi, body.encode("utf-8") if isinstance(body, str) else body)
@@ -62,6 +73,37 @@ def rels(*rs):
 def rel(rid, typ, target, ext=False):
     t = typ if typ.startswith("http") else RT + typ
     return '<Relationship Id="%s" Type="%s" Target="%s"%s/>' % (rid, t, target, ' TargetMode="External"' if ext else "")
+
+
+OFD = "application/vnd.openxmlformats-officedocument."
+# What a producer of Office files declares for each part: the extractor tells what a part is by this, not by its path (附三.1).
+INFER_CT = [
+    (r"^docProps/core\.xml$", "application/vnd.openxmlformats-package.core-properties+xml"),
+    (r"^docProps/app\.xml$", OFD + "extended-properties+xml"), (r"^docProps/custom\.xml$", OFD + "custom-properties+xml"),
+    (r"^docMetadata/LabelInfo\.xml$", "application/vnd.ms-office.classificationlabels+xml"),
+    (r"^word/(header|footer)\d*\.xml$", None), (r"^word/footnotes\.xml$", OFD + "wordprocessingml.footnotes+xml"),
+    (r"^word/comments\.xml$", OFD + "wordprocessingml.comments+xml"), (r"^word/commentsExtended\.xml$", "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"),
+    (r"^word/people\.xml$", "application/vnd.openxmlformats-officedocument.wordprocessingml.people+xml"),
+    (r"^word/styles\.xml$", OFD + "wordprocessingml.styles+xml"), (r"^word/settings\.xml$", OFD + "wordprocessingml.settings+xml"),
+    (r"^(word|ppt)/theme/theme\d+\.xml$", OFD + "theme+xml"),
+    (r"^xl/worksheets/sheet\d+\.xml$", OFD + "spreadsheetml.worksheet+xml"), (r"^xl/sharedStrings\.xml$", OFD + "spreadsheetml.sharedStrings+xml"),
+    (r"^xl/styles\.xml$", OFD + "spreadsheetml.styles+xml"), (r"^xl/comments\d*\.xml$", OFD + "spreadsheetml.comments+xml"),
+    (r"^xl/tables/table\d+\.xml$", OFD + "spreadsheetml.table+xml"), (r"^xl/drawings/drawing\d+\.xml$", OFD + "drawing+xml"),
+    (r"^(xl|ppt|word)/charts/chart\d+\.xml$", OFD + "drawingml.chart+xml"),
+    (r"^ppt/slides/slide\d+\.xml$", OFD + "presentationml.slide+xml"), (r"^ppt/slideMasters/slideMaster\d+\.xml$", OFD + "presentationml.slideMaster+xml"),
+    (r"^ppt/slideLayouts/slideLayout\d+\.xml$", OFD + "presentationml.slideLayout+xml"), (r"^ppt/notesSlides/notesSlide\d+\.xml$", OFD + "presentationml.notesSlide+xml"),
+    (r"^ppt/commentAuthors\.xml$", OFD + "presentationml.commentAuthors+xml"), (r"^ppt/comments/comment\d+\.xml$", OFD + "presentationml.comments+xml"),
+]
+
+
+def infer_ct(name):
+    import re as _re
+    for pat, ctype in INFER_CT:
+        if _re.match(pat, name):
+            if ctype is None:
+                return OFD + "wordprocessingml.%s+xml" % ("header" if "header" in name else "footer")
+            return ctype
+    return None
 
 
 def package(kind, main_xml, main_rels=(), extras=()):
@@ -377,7 +419,7 @@ def pptx_cases():
     pic = ('<p:pic><p:nvPicPr><p:cNvPr id="5" name="图片 4" descr="公司标志"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId6"/></p:blipFill><p:spPr/></p:pic>')
     c["pptx_picture"] = pptx(sp(2, "标题 1", "带图的幻灯片") + pic, rl=[rel("rId6", "image", "../media/image1.png")],
                              extras=[("ppt/media/image1.png", make_png(8, 8, chunks=[png_chunk(b"tEXt", b"Comment\x00Created with python-pptx")], gradient=True))], title="图片")
-    c["pptx_two_paragraphs"] = pptx(sp(2, "文本框 1", ("第一段的", "两个片段"), "第二段 13800 138000"), title="多段")
+    c["pptx_two_paragraphs"] = pptx(sp(2, "文本框 1", ("第一段的", "两个片段"), "第二段 共 3801 项"), title="多段")
     return c
 
 

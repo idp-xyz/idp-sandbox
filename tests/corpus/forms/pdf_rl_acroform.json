@@ -1,0 +1,17 @@
+{
+ "case": "pdf_rl_acroform",
+ "name": "pdf_rl_acroform.pdf",
+ "checked": "text",
+ "segments": [
+  "Report",
+  "办公助手",
+  "测试",
+  "anonymous",
+  "ReportLab PDF Library - (opensource)",
+  "name",
+  "Name",
+  "Zhang San",
+  "name",
+  "Name:"
+ ]
+}

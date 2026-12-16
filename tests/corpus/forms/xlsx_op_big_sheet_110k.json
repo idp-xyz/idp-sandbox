@@ -1,0 +1,9 @@
+{
+ "case": "xlsx_op_big_sheet_110k",
+ "name": "xlsx_op_big_sheet_110k.xlsx",
+ "checked": "text",
+ "segments": [
+  "大表",
+  "openpyxl"
+ ]
+}

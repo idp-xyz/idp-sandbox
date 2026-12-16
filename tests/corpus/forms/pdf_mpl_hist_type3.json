@@ -1,0 +1,23 @@
+{
+ "case": "pdf_mpl_hist_type3",
+ "name": "pdf_mpl_hist_type3.pdf",
+ "checked": "text",
+ "segments": [
+  "Chart hist",
+  "matplotlib",
+  "Matplotlib v3.11.2, https://matplotlib.org",
+  "Matplotlib pdf backend v3.11.2",
+  "3.0",
+  "2.5",
+  "2.0",
+  "1.5",
+  "1.0",
+  "0.5",
+  "0.0",
+  "1",
+  "2",
+  "3",
+  "4",
+  "5"
+ ]
+}

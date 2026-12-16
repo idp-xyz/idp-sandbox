@@ -1,0 +1,14 @@
+{
+ "case": "xlsx_op_image",
+ "name": "xlsx_op_image.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet",
+  "财务部",
+  "带图片",
+  "财务部",
+  "Image 1",
+  "Picture",
+  "图片在下面"
+ ]
+}

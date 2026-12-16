@@ -1,0 +1,14 @@
+{
+ "case": "pdf_rl_links",
+ "name": "pdf_rl_links.pdf",
+ "checked": "text",
+ "segments": [
+  "Report",
+  "办公助手",
+  "测试",
+  "anonymous",
+  "ReportLab PDF Library - (opensource)",
+  "https://example.com/report?id=7",
+  "See the online report"
+ ]
+}

@@ -156,9 +156,12 @@ Kubernetes：`kubectl apply -k deploy/kubernetes`（先把镜像摘要、API 服
 
 - **目录变化**：开关一开，目录就变（两个新工具、两个导出工具的说明）。和第 1 批一样要在同一个窗口里重新 discover、四眼批准；这期间这个 target 的**所有**工具（含 `sandbox_run`）都被漂移检查挡住。提交和丢弃只授给 HOST 的角色，网关 `hostOnlyTools` 加 `sandbox__sandbox_delivery_*`，任何发布件的允许列表都不写它们。回滚：先去掉 HOST 的 `deliveries`（交付失败，不漏），再关开关，重新发现、批准。
 - **只能一个实例**：暂存在内存里。`deploy/kubernetes/sandbox.yaml` 必须是 `replicas: 1`、`strategy: Recreate`（`tests/deploy` 与平台的 `tools/k8s_check.py` 在 CI 里查）；compose 一个容器。服务启动时不读自己的 Deployment（不加 RBAC）。
-- **内存**：保管区最多 8 个暂存 × 传输上限（25 MiB 时 200 MiB），再加同时 2 个检查在内存里的输入；容器内存按此给。
+- **内存**：保管区最多 8 个暂存 × 传输上限（25 MiB 时 200 MiB），再加同时 2 个检查在内存里的输入（读进来的一份与留下的一份）和每个结构检查最多留 48 MiB（关系、内容类型、内嵌的工作簿）；`deploy/kubernetes/sandbox.yaml` 的限额是 768 Mi（请求 384 Mi），`tests/deploy` 检查它够用。结构检查是逐个条目流式的，一个 4.5 MiB、解开 40 MiB 的 docx 堆只多 1 MiB（以前 112 MiB）；它在每成员的位子和检查池的位子之后才跑。
 - **抽取器镜像** `idp-sandbox-filecheck`：`bash deploy/filecheck/build.sh` 构建，`IDP_SANDBOX_FILECHECK_IMAGE` 指向它。每次检查一个新容器：无网络、只读根、去掉全部能力、用户 65534、512 MiB 不带交换、1 CPU、16 个进程、`nofile` 64、`fsize` 0、`/tmp` 8 MiB `noexec`、`LogConfig: none`、20 秒；输入是新卷、只读挂在 `/in`。`IDP_SANDBOX_RUNTIME` 配了 gVisor 就用。
 - **Kubernetes**：`IDP_SANDBOX_CHECK_RUNTIME_CLASS=gvisor`（没设用 `IDP_SANDBOX_RUNTIME_CLASS`）；Pod 的角色标签是 `check`，运行命名空间的 NetworkPolicy 已包含它；输入是分块的 ConfigMap，读完输出就删 Job、Pod 与 ConfigMap；ConfigMap 配额升到 128（两个 25 MiB 的检查各 26 块）。**这个命名空间不要进日志采集**（节点上的 Pod 日志里短暂有抽取器的输出）；etcd 压缩与加密由平台负责；`ulimit -u` 不设（按 UID 全节点计数）。本批的 kind 检查由平台的完整 kind 运行覆盖。
-- **限额**：每成员 2 个暂存、全局 8 个（`IDP_SANDBOX_MAX_STAGES_PER_CALLER`、`_MAX_STAGES`）；暂存 5 分钟；只有超过 60 秒（HOST 的检查预算）的暂存才可能被挤掉；每成员同时 1 个检查，全局 `IDP_SANDBOX_MAX_CHECKS`（2）个，另外最多 4 个排队、最多等 5 秒；导出每成员每分钟 6 次。HOST 的 `toolTimeout` 不得小于 55 秒（HOST 启动时检查）。
+- **一次暂存调用的总截止时间**：`IDP_SANDBOX_STAGE_DEADLINE_S`，默认 48 秒（渲染、读、排队、检查加在一起，HOST 每次调用给 60 秒）；超了答复 `check_timeout`。抽取器残留 120 秒之后才算残留（一个 Job 活 20+30 秒，等它最多 +15 秒）。
+- **看检查的结果（不含文件的字）**：每次检查一行日志 `msg=check`，字段 `verdict`、`detail`（封闭词表里的词）、`checked`（text/partial/image）、`size`、`ms`；指标 `idp_sandbox_calls_total{tool="check",outcome="<verdict>"}` 与 `idp_sandbox_call_seconds_total{tool="check"}`。名字与文字从不进这一行。kind 上的检查用它们对照 HOST 的 `file.withheld` 原因。
+- **限额**：每成员 2 个暂存、全局 8 个（`IDP_SANDBOX_MAX_STAGES_PER_CALLER`、`_MAX_STAGES`）；暂存 5 分钟；只有超过 90 秒的暂存才可能被挤掉（HOST 的检查预算 60 秒再加提交的余量）；每成员同时 1 个检查，全局 `IDP_SANDBOX_MAX_CHECKS`（2）个，另外最多 4 个排队、最多等 5 秒；导出每成员每分钟 6 次。HOST 的 `toolTimeout` 不得小于 55 秒（HOST 启动时检查）。
 - **每 30 秒**清一次到期的暂存与墓碑，并删掉超过 40 秒（两倍超时）的抽取器残留；启动时 `Sweep` 清掉按标签找得到的一切。
 - **剩余风险**见 ADR-0001 D44 的表：有意隐藏、显示时拼字、版面拼字、字形、图里的字都不防；升级之前交付的文件没检查过。
+- **构建与测试（CI）**：`make filecheck-image`（pypdf 轮子按 SHA-256 取，`deploy/filecheck/fetch-wheel.sh`）、`make corpusgen-image`（只给测试用的镜像，固定哈希的 python-docx、openpyxl、python-pptx、matplotlib、reportlab、pypdf），然后 `make test-ci`：`CI=true` 时 Python 一侧、语料库、隔离测试缺什么都是失败，不是跳过。`build.sh` 在 `umask 077` 下也能跑（冒烟用的临时目录和文件显式 chmod，让 65534 读得到）。

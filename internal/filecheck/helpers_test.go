@@ -73,13 +73,25 @@ func fcScript(t testing.TB) string {
 	return filepath.Join(fcRoot(t), "deploy", "filecheck", "filecheck")
 }
 
+// ciSkip is t.Skip, except that under CI (CI=true) a missing part of the test rig is a failure: the Python side of the check and the
+// isolation tests must never be skipped there (delivered-files-design-v2.md, 附三.5).
+func ciSkip(t testing.TB, why string) {
+	t.Helper()
+	if os.Getenv("CI") == "true" {
+		t.Fatalf("CI=true and %s: skipping is a failure here (bash deploy/filecheck/fetch-wheel.sh)", why)
+	}
+	t.Skip(why)
+}
+
 func fcPypdf(t testing.TB) string {
 	if p := os.Getenv("IDP_FILECHECK_PYPDF_PATH"); p != "" {
 		return p
 	}
-	w := filepath.Join(fcRoot(t), "build", "office", "wheels", "pypdf-6.21.4-py3-none-any.whl")
-	if _, err := os.Stat(w); err == nil {
-		return w
+	for _, rel := range []string{"build/filecheck/wheels/pypdf-6.21.4-py3-none-any.whl", "build/office/wheels/pypdf-6.21.4-py3-none-any.whl"} {
+		w := filepath.Join(fcRoot(t), rel)
+		if _, err := os.Stat(w); err == nil {
+			return w
+		}
 	}
 	return ""
 }
@@ -87,10 +99,10 @@ func fcPypdf(t testing.TB) string {
 func fcSkipIfNoPython(t testing.TB) {
 	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 not found")
+		ciSkip(t, "python3 not found")
 	}
 	if os.Getenv("IDP_FILECHECK_SCRIPT") == "" && fcPypdf(t) == "" {
-		t.Skip("no pypdf found (IDP_FILECHECK_PYPDF_PATH)")
+		ciSkip(t, "no pypdf found (IDP_FILECHECK_PYPDF_PATH, build/filecheck/wheels)")
 	}
 }
 
@@ -185,7 +197,17 @@ const (
 )
 
 func ctypes(main string) string {
-	return xmlH + `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="svg" ContentType="image/svg+xml"/><Override PartName="` + main + `" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`
+	ct := "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+	switch {
+	case strings.Contains(main, "/xl/"):
+		ct = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+	case strings.Contains(main, "/ppt/"):
+		ct = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+	}
+	return xmlH + `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="svg" ContentType="image/svg+xml"/><Override PartName="` + main + `" ContentType="` + ct + `"/>` +
+		`<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/><Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/>` +
+		`<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
+		`<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>`
 }
 
 func rels(rs ...string) string {

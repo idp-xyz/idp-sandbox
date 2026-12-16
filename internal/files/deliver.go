@@ -62,9 +62,8 @@ func ref(verdict, detail string) *Refusal { return &Refusal{verdict, detail} }
 var limits = struct{ part, total int64 }{64 << 20, 256 << 20}
 
 const (
-	maxPixels  = 40_000_000
-	xmlDepth   = 256
-	maxRelsLen = 4 << 20
+	maxPixels = 40_000_000
+	xmlDepth  = 256
 )
 
 var (
@@ -477,10 +476,6 @@ func readXref(data []byte, off int) (xsec, bool) {
 }
 
 // --- OOXML (Z1-Z5, O1-O5) ---
-
-const (
-	rtPrefixSuffix = "/"
-)
 
 var wantMain = map[string]string{
 	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
@@ -1039,6 +1034,9 @@ func checkPackage(ext string, parts []*part, byName map[string]*part, depth int)
 					return ref(VerdictActive, "ooxml.rel.external")
 				}
 				u := strings.ToLower(strings.TrimSpace(r.target))
+				if strings.HasPrefix(u, "#") { // a place in this very document
+					continue
+				}
 				if !(strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "mailto:")) {
 					return ref(VerdictActive, "ooxml.rel.external")
 				}

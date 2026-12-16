@@ -318,7 +318,6 @@ HOST 只把最终名字写进 schema 里带标记的属性，不再靠属性名�
 ### 测试：先写、先红
 - Go 结构检查：`internal/files/deliver_test.go` 先对放行一切的桩跑，97 个失败项（`red-files.txt`），再实现到全绿。暂存仓：对返回 `ErrInvalid` 的桩 17 个测试红；工具层：6 个红加一个 panic；Docker 后端：3 个红；Kubernetes 后端：4 个红。（`TestStagedDeliveryOffKeepsTheCatalogueAsItWas` 与驱动测试 `driver_test.go` 一开始就绿：前者钉住没改的行为，后者在驱动之后写；它们的价值由下面的移除行证明。）
 - Python 侧（`internal/filecheck`）：对"总是 ok、`full` 为空"的桩 31 个顶层测试红，实现后全绿。
-- 红的版本留在 `/tmp/claude-1000/s/435859148728/scratchpad/` 下的 `red-*.txt` 与 `fc/red_stub_run.txt`。
 
 ### 移除行（每行：拿掉控制，测试变红，再恢复）
 | 控制 | 变红的测试 |
@@ -387,3 +386,49 @@ Kubernetes 上真实的 ConfigMap 分块挂载、gVisor RuntimeClass 与 `ulimit
 6. v2 §2.2 说被拒的是 `stage` 总有 32 位十六进制：HOST 的解析器只要求 `ok` 时有；我始终给，但它不可提交。
 7. 全局暂存上限已满时能挤谁，v2 只写了同一所有者；这里选了任何超过 60 秒的暂存。
 8. K17 的运行时检查按决定 3 改成静态检查；`tools/k8s_check.py` 里是否查沙箱的副本数是平台的事。
+
+## 第 2 批审查之后的修正（D51–D58；决策人委托维护方决定；依据 `delivered-files-design-v2.md` 附二、附三）
+
+两轮代码审查确认了协议核心与 Docker 隔离；下面是必须改的：两个 B1 绕过、几类正常文件的误拒、一处服务 OOM、Python 一侧在 CI 里从未真的跑过。每一条先写测试、看它红、再改；红的证据是"对旧代码跑新测试"和"拿掉控制再跑"。
+
+**D51 按内容类型分派，不按路径（附三.1）。** Python：先读 `[Content_Types].xml`，经 `_rels/.rels` 找主部件；**每个** XML 部件（按类型或开头的字节判断）都过域扫描、结构检查与公式检查，不论放在哪个路径；SVG 按类型或根元素认；名字从每个工作簿类型的部件里读。Go：XML 部件必须有 XML 类型；PNG、JPEG 的类型要对得上字节；`.bin` 只在类型含 printerSettings 且字节不是任何文件格式也不是 XML 时放行（≤ 64 KiB）；`.ttf/.otf/.ttc` 字体按字节放行。审查的三个 PoC（主部件在 `docProps/document.xml` 的 DDEAUTO、`xl/printerSettings/sheet1.bin` 里的 `_xlfn.WEBSERVICE`、名为 `image2.xml` 的 SVG 里的 `<script>`）现在都被拒。测试：`TestPartsAreDispatchedByContentTypeNotByPath`、`internal/filecheck/fixround_test.go`。
+
+**D52 域：** 外层指令以嵌套域开头就拒（`docx.field.other`；`{ {QUOTE "DDEAUTO …"} }`）。
+
+**D53 PDF。** `/Prev` 不再按整个文件匹配（大纲里的 `/Prev` 曾让 pypdf 6.21.4 的两个书签文件被拒），只看 `chain[0].hasPrv`、段数与 `%%EOF` 数；语料里有两个书签的 pypdf 文件与三个书签的 reportlab 文件。单个流的上限设在 pypdf 实际读的 `Configuration` 里（旧代码设的是已弃用的常量，40 MiB 流的测试现在会红）。PDF 的对象数把对象流里的对象算上；xref 的 `/Index`、`/Size` 有上限。
+
+**D54 内存（OOM）。** 结构检查逐个条目流式：XML 直接在解压流上扫（UTF-16 才读进内存），只保留关系、内容类型、`/embeddings/` 下的 xlsx 与 VML，合计 ≤ 48 MiB；`CheckDelivery` 放在每成员的位子与检查池的位子**之后**。实测：4.5 MiB 的 docx、解开 40 MiB 的 XML，堆比基线多 112 MiB（旧）→ 1 MiB（新）（`TestAnOoxmlPackageIsCheckedAsAStream`，GOGC=10 下取峰值）。Deployment 的内存限额 256 Mi → 768 Mi（请求 384 Mi），`tests/deploy` 按 RUNBOOK §8 的算式检查。
+
+**D55 CI 真的跑 Python 与隔离测试。** `deploy/filecheck/fetch-wheel.sh` 按 SHA-256 取 pypdf 轮子；`make filecheck-image`、`make corpusgen-image`、`make test-ci`（`CI=true`）；`ci.yml` 先建两个镜像再测试；`CI=true` 时 python、pypdf、Docker、镜像缺哪个，测试都是失败（`ciSkip`、`skipOrFail`），不是跳过。一次 `CI=true` 的完整 `go test -race -v ./internal/... ./tests/deploy/`：812 个测试，PASS 812，SKIP 0；集成测试（真 Docker、重建后的镜像）全过。`build.sh` 在 `umask 077` 下也能跑（临时目录与文件显式 chmod，让 65534 读得到）。
+
+**D56 不该拒的正常文件（附三.7）。** 工作簿与文档内的超链接（`#Sheet2!A1`，Go 与 Python 两侧）；内嵌 `.ttf/.otf`；Markdown 先去掉围栏代码与行内代码再做 HTML 检查（代码文字仍在 `full`；缩进式代码块没有处理）；CSV 以 `+`/`-` 开头、后面只是数字类内容的格放行（`+86 138 0013 8000`、`-$5.00`），`=`、`@`、`+`/`-` 后跟非数字（`- done`）、制表符或回车后跟 `=+-@` 照拒；txt、csv、md 只要合法 UTF-8 且没有被禁的控制字符（允许 `\f`），不按魔数嗅探（以 MZ、GIF8 开头的文字是文字）；独立图片末尾只有 0 字节填充时放行并去掉；处理指令放行 `mso-application`、`mso-contentType`；大表格流式处理（110k×10 约 3 秒），`full` 超过 4 MiB 是 `too_large`（"把文件拆小"），这是写明的已知限制；函数清单按官方清单补全（`ISOMITTED`、`MUNIT`、`USDOLLAR`、`ECMA.CEILING` 等，`testdata/xlsx_standard_list.txt` 496 个名字）；`ppaction://` 只放 `noaction`、`hlinkshowjump`、`hlinksldjump`，`hlinkpres`、`hlinkfile`、`ole`、`macro`、`program` 拒。
+
+**D57 `full` 补上与 B1 补漏（附三.8、9；附二.2）。** 补：图表系列名字面量、`tblCaption`/`tblDescription`、新式批注作者、透视表字段名与项目名；图片元数据的解压预算按每个文件；应用自己生成的编号（KSOProductBuildVer、ICV、KSOTemplateDocerSaveRecord、ContentTypeId、MSIP 标签的 SiteId/ActionId/SetDate/ContentBits/Method）与非文字类型的自定义属性不进 `full`，`app.xml` 只取 Company 与 Manager。B1：`_xll.`、`_xludf.` 前缀的加载项函数不能用 `_xlpm.` 之类的前缀混过（调用、LAMBDA 参数、定义名三处）；透视的 `cacheField`/`calculatedItem` 的 `formula` 属性当公式查；Markdown 的 `<input>` 拒，alt 文字里有方括号的远程图片照样认出。语料库自己的电话近似规则已删（附二.3），只断言 B1 通过与 `full` 产出。
+
+**D58 时序、结果与小问题。**
+- 暂存保护时间 60 → 90 秒（附二.9）；整个暂存调用有 48 秒的总截止时间（`IDP_SANDBOX_STAGE_DEADLINE_S`，附二.7），超了答复判定 `check_timeout`（非错误的结果，HOST 当暂时性）；抽取器残留的回收界限 120 秒（一个 Job 活 20+30 秒，等它最多再 15 秒；`ValidateStaged` 检查它不得小于 timeout + 45 秒）；回收不删正在提交的暂存。
+- Workspace 交付：4xx 以外（5xx、2xx 但正文不是文件记录、连接失败）都是 `delivery_unknown`，不能报成失败（`TestADeliveryThatMayHaveBeenTakenIsNotAFailure`）。
+- `ParseOutput`：`checked:"image"` 当且仅当文件是 png、jpg；`text`、`partial` 必须带 `full`（附三.12、附二.8）；`sha256` 要么填好要么不出现；`detail`、`mediaType` 为空时省略。`tests/corpus/stage_results.json` 是真实的暂存结果（文字通过、图片通过、内容被拒、太大），`stage` 是固定的 32 个 0，给 HOST 的契约测试用。
+- 每次检查一行日志 `msg=check`（`verdict`、`detail`、`checked`、`size`、`ms`，没有名字与文字）和计数 `idp_sandbox_calls_total{tool="check",outcome="<verdict>"}`，名字写在 RUNBOOK §8。
+- `ValidateStaged` 在读完 `IDP_SANDBOX_TRANSFER_MB` 之后才调用；死代码删了；`docker_test` 的变量遮蔽修了；拆掉后不会单独变红的控制标成"纵深防御"，不算移除行。
+
+**D59 语料库用真实工具生成（附三.13）。** 测试专用镜像 `deploy/corpusgen/`（python-docx、openpyxl、python-pptx、matplotlib、reportlab、pypdf，21 个轮子各按 SHA-256 固定，`--require-hashes`，仅构建时联网），测试时在无网络、只读根的容器里现场生成，仓库里没有二进制文件，黄金 forms 来自生成结果（连生成两次逐字节相同）。192 个文件：docx 21、xlsx 19、pptx 13、pdf 27、png 12、jpg 11、csv 6、md 6、txt 5；按生成者：骨架 66、matplotlib 14、python-docx 9、openpyxl 8、python-pptx 6、reportlab 6、Pillow 6、pypdf 5（其余为 officecli 与 md2pdf 的可选测试）。审查抽样里被拒的 6 种情形各有一份：工作簿内超链接、内嵌 ttf、Mac 缩略图的 NUL 填充、SharePoint 的 `<?mso-contentType?>`、110k×10 的表、两个书签的 PDF。误拒 0。
+
+### 本轮的移除行
+| 控制 | 变红的测试 |
+|---|---|
+| PDF：`/Prev` 只看 trailer | `TestAPdfWithOutlinesIsNotAnIncrementalUpdate` |
+| 文字不按魔数嗅探；允许 `\f` | `TestOrdinaryFilesThatWereRefusedAreNot` |
+| PNG、JPEG 末尾 0 填充；ttf 字节；`mso-contentType` | 同上 |
+| XML 部件要 XML 类型；`.bin` 要 printerSettings 类型 | `TestPartsAreDispatchedByContentTypeNotByPath` |
+| 流式（不保留部件） | `TestAnOoxmlPackageIsCheckedAsAStream` |
+| 结构检查在位子之后 | `TestTheStructuralCheckRunsOnlyWithAPlace` |
+| 正在提交的不回收 | `TestAStageBeingCommittedIsNotReaped` |
+| 90 秒保护 | `TestAStageIsSafeFromEvictionForNinetySeconds` |
+| 回收界限；校验 | `TestReapRemovesLeftoverCheckContainers`、`TestStagedDeliveryIsOffByDefaultAndNeverOnTheIngestInstance` |
+| 48 秒总截止；截止即 `check_timeout` | `TestAStagingCallHasADeadlineOfItsOwn`（挂起）、`TestADeadlineOverTheCheckIsACheckTimeout` |
+| 5xx、2xx 坏正文即 `delivery_unknown` | `TestADeliveryThatMayHaveBeenTakenIsNotAFailure` |
+| image 当且仅当 png/jpg；text 必须带 full | `TestCheckedIsImageIfAndOnlyIfTheFileIsAPngOrAJpg` |
+| 文档内超链接 | `TestAnInDocumentHyperlinkIsNotExternal` |
+| Python 一侧的新控制（分派、嵌套域、`Configuration`、`#` 链接、PI、NUL 填充、文字控制、ppaction、函数清单、逐文件预算、图表/表格/作者/透视文字、透视公式、Markdown 代码与 `<input>`、CSV 规则、对象流计数、`/Index` 上限、属性过滤） | `internal/filecheck/fixround_test.go` 与既有的攻击测试 |
+| 纵深防御（单独拿掉仍绿，两层一起拿掉才红）：XML 按类型或按字节判断、`_xll` 的三处 | 由对方一层覆盖，不算移除行 |

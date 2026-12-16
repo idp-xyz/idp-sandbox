@@ -2,14 +2,17 @@ package filecheck
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"idp-sandbox/internal/files"
 )
@@ -19,105 +22,111 @@ import (
 // redaction on (e-mail, phone, card, \d{17}[\dXx]) not one segment of its form may hit.
 
 type corpusFile struct {
-	Case string `json:"case"`
-	Name string `json:"name"`
-	Ext  string `json:"ext"`
-	data []byte
+	Case     string `json:"case"`
+	Name     string `json:"name"`
+	Ext      string `json:"ext"`
+	Producer string `json:"producer"`
+	data     []byte
 }
 
+const corpusgenImage = "idp-sandbox-corpusgen:dev"
+
+var (
+	corpusOnce  sync.Once
+	corpusFiles []corpusFile
+	corpusErr   string
+)
+
+// corpus is the corpus of the whole: the skeletons of tests/corpus/gen.py (what the tools cannot make: WPS parts, sensitivity labels, SVG icons with
+// a PNG fallback, the comments of Microsoft 365, creationId) and the files the real tools write, python-docx, openpyxl, python-pptx, matplotlib,
+// Pillow, reportlab and pypdf, made in the image of deploy/corpusgen when the test runs. Under CI a corpus without its real half is a failure.
 func corpus(t testing.TB) []corpusFile {
 	t.Helper()
 	fcSkipIfNoPython(t)
-	dir := t.TempDir()
+	corpusOnce.Do(func() { corpusFiles, corpusErr = makeCorpus(t) })
+	if corpusErr != "" {
+		ciSkip(t, corpusErr)
+	}
+	return corpusFiles
+}
+
+func makeCorpus(t testing.TB) ([]corpusFile, string) {
+	read := func(dir, producer string) ([]corpusFile, error) {
+		b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+		if err != nil {
+			return nil, err
+		}
+		var list []corpusFile
+		if err := json.Unmarshal(b, &list); err != nil {
+			return nil, err
+		}
+		for i := range list {
+			if list[i].Producer == "" {
+				list[i].Producer = producer
+			}
+			if list[i].data, err = os.ReadFile(filepath.Join(dir, list[i].Name)); err != nil {
+				return nil, err
+			}
+		}
+		return list, nil
+	}
+	dir, err := os.MkdirTemp("", "corpus-skel-")
+	if err != nil {
+		return nil, err.Error()
+	}
 	cmd := exec.Command("python3", "-I", "-B", filepath.Join(fcRoot(t), "tests", "corpus", "gen.py"), dir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("gen.py: %v: %s", err, out)
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	list, err := read(dir, "skeleton")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var list []corpusFile
-	if err := json.Unmarshal(b, &list); err != nil {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return nil, "docker not found: the corpus of the real producers needs " + corpusgenImage
+	}
+	if err := exec.Command("docker", "image", "inspect", corpusgenImage).Run(); err != nil {
+		return nil, "image " + corpusgenImage + " is not built (bash deploy/corpusgen/build.sh)"
+	}
+	out, err := os.MkdirTemp("", "corpus-real-")
+	if err != nil {
+		return nil, err.Error()
+	}
+	if err := os.Chmod(out, 0o777); err != nil { // the generator runs as 65534 and writes here, whatever the umask of this process is
+		return nil, err.Error()
+	}
+	name := uniq("claude-fc-gen-")
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Second)
+	defer cancel()
+	gen := exec.CommandContext(ctx, "docker", "run", "--rm", "--name", name, "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--user", "65534:65534", "--memory", "2g", "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m", "-e", "HOME=/tmp", "-v", out+":/out", corpusgenImage,
+		"python", "-I", "-B", "/usr/local/bin/gen_real.py", "/out")
+	if b, err := gen.CombinedOutput(); err != nil {
+		_ = exec.Command("docker", "rm", "-f", name).Run()
+		t.Fatalf("the corpus of the real producers could not be made: %v: %.2000s", err, b)
+	}
+	real, err := read(out, "")
+	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range list {
-		if list[i].data, err = os.ReadFile(filepath.Join(dir, list[i].Name)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return list
+	all := append(list, real...)
+	sort.Slice(all, func(i, j int) bool { return all[i].Case < all[j].Case })
+	return all, ""
 }
 
-var (
-	reEmail = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	rePhone = regexp.MustCompile(`(?:^|\D)(?:\+?86[- ]?)?1[3-9]\d{9}(?:\D|$)`)
-	reID18  = regexp.MustCompile(`\d{17}[\dXx]`)
-	reCard  = regexp.MustCompile(`\d(?:[ -]?\d){12,18}`)
-)
+func isImage(ext string) bool { return ext == "png" || ext == "jpg" }
 
-func luhn(digits string) bool {
-	sum, alt := 0, false
-	for i := len(digits) - 1; i >= 0; i-- {
-		d := int(digits[i] - '0')
-		if alt {
-			if d *= 2; d > 9 {
-				d -= 9
-			}
-		}
-		sum += d
-		alt = !alt
-	}
-	return sum%10 == 0
-}
-
-// hostHits is an approximation of what idp-host does to one segment with the redaction on: e-mail, mainland phone, card (13 to 19
-// digits, Luhn) and the forbidden pattern \d{17}[\dXx].
-func hostHits(seg string) []string {
-	var hits []string
-	if reEmail.MatchString(seg) {
-		hits = append(hits, "email")
-	}
-	if rePhone.MatchString(seg) {
-		hits = append(hits, "phone")
-	}
-	if reID18.MatchString(seg) {
-		hits = append(hits, "id18")
-	}
-	for _, m := range reCard.FindAllString(seg, -1) {
-		d := strings.NewReplacer(" ", "", "-", "").Replace(m)
-		// every window of 13 to 19 digits in the run: a card number may sit inside a longer run of digits
-		for i := 0; i < len(d); i++ {
-			for n := 13; n <= 19 && i+n <= len(d); n++ {
-				if luhn(d[i : i+n]) {
-					hits = append(hits, "card")
-					i, n = len(d), 20
-				}
-			}
-		}
-	}
-	return hits
-}
-
-func TestHostApproximationRecognisesWhatItShould(t *testing.T) {
-	for _, s := range []string{"a@b.cn", "13800138000", "4111 1111 1111 1111", "11010519491231002X", "+86 13800138000"} {
-		if len(hostHits(s)) == 0 {
-			t.Errorf("%q is not a hit", s)
-		}
-	}
-	for _, s := range []string{"4111", "1,280.50", "20261216-0001", "13800 138000", "2260.50"} {
-		if h := hostHits(s); len(h) != 0 {
-			t.Errorf("%q hits %v", s, h)
-		}
-	}
-}
-
+// The acceptance: no file of the corpus is refused (false refusals are 0). A file passes when the structural check of Go says nothing against it,
+// the extractor says ok, and a form is made of everything that has text. What idp-host does to the segments with the real rules of the release
+// is its own test (idp-host internal/harness, with tests/corpus/forms/corpus_forms.json): this one does not guess at them.
 func TestTheFalseRefusalCorpusIsDeliveredWhole(t *testing.T) {
 	list := corpus(t)
 	count := map[string]int{}
+	byProducer := map[string]int{}
 	var falseRefusals []string
 	for _, f := range list {
 		count[f.Ext]++
+		byProducer[f.Producer]++
 		out, ref := files.CheckDelivery(f.Name, f.data)
 		if ref != nil {
 			falseRefusals = append(falseRefusals, f.Name+": Go "+ref.Error())
@@ -128,7 +137,7 @@ func TestTheFalseRefusalCorpusIsDeliveredWhole(t *testing.T) {
 			falseRefusals = append(falseRefusals, f.Name+": extractor "+o.Verdict+" "+o.Detail)
 			continue
 		}
-		if f.Ext == "png" || f.Ext == "jpg" {
+		if isImage(f.Ext) {
 			if o.Checked != "image" {
 				t.Errorf("%s: checked %q", f.Name, o.Checked)
 			}
@@ -137,35 +146,48 @@ func TestTheFalseRefusalCorpusIsDeliveredWhole(t *testing.T) {
 		if len(o.segs()) == 0 {
 			t.Errorf("%s: no form was produced", f.Name)
 		}
-		for _, g := range o.segs() {
-			if h := hostHits(g); len(h) > 0 {
-				falseRefusals = append(falseRefusals, f.Name+": segment hits "+strings.Join(h, ",")+": "+g)
-			}
-		}
 	}
-	var exts []string
+	var exts, prods []string
 	for e := range count {
 		exts = append(exts, e)
 	}
-	sort.Strings(exts)
-	var sum []string
-	for _, e := range exts {
-		sum = append(sum, e+"="+strings.TrimSpace(strings.Repeat(" ", 0)+itoa(count[e])))
+	for p := range byProducer {
+		prods = append(prods, p)
 	}
-	t.Logf("corpus files per format: %s; false refusals: %d", strings.Join(sum, " "), len(falseRefusals))
+	sort.Strings(exts)
+	sort.Strings(prods)
+	var sum, psum []string
+	for _, e := range exts {
+		sum = append(sum, fmt.Sprintf("%s=%d", e, count[e]))
+	}
+	for _, p := range prods {
+		psum = append(psum, fmt.Sprintf("%s=%d", p, byProducer[p]))
+	}
+	t.Logf("corpus files per format: %s; per producer: %s; false refusals: %d", strings.Join(sum, " "), strings.Join(psum, " "), len(falseRefusals))
 	for _, e := range []string{"docx", "xlsx", "pptx", "pdf", "md", "txt", "csv", "png", "jpg"} {
 		if count[e] < 5 {
 			t.Errorf("only %d %s files in the corpus, want at least 5", count[e], e)
 		}
 	}
+	for _, p := range []string{"python-docx", "openpyxl", "python-pptx", "matplotlib", "Pillow", "reportlab", "pypdf"} {
+		if byProducer[p] < 5 {
+			t.Errorf("only %d files of %s in the corpus, want at least 5", byProducer[p], p)
+		}
+	}
+	// the files of the real files that were refused once: each of these cases is in the corpus
+	have := map[string]bool{}
+	for _, f := range list {
+		have[f.Case] = true
+	}
+	for _, c := range []string{"xlsx_op_inworkbook_hyperlink", "docx_pd_embedded_ttf", "pptx_pp_embedded_ttf", "docx_pd_thumbnail_nul", "docx_pd_sharepoint_pi", "xlsx_op_big_sheet_110k",
+		"pdf_py_two_bookmarks", "pdf_rl_bookmarks", "pptx_pp_chart_embedded_workbook", "pptx_pp_hyperlinks_jumps", "xlsx_op_chart_literal_title"} {
+		if !have[c] {
+			t.Errorf("the case %s is not in the corpus", c)
+		}
+	}
 	for _, fr := range falseRefusals {
 		t.Errorf("false refusal: %s", fr)
 	}
-}
-
-func itoa(n int) string {
-	b, _ := json.Marshal(n)
-	return string(b)
 }
 
 type formFile struct {
@@ -209,7 +231,7 @@ func TestCorpusFormsMatchTheGoldenFiles(t *testing.T) {
 		}
 	}()
 	for _, f := range list {
-		if f.Ext == "png" || f.Ext == "jpg" {
+		if isImage(f.Ext) {
 			continue
 		}
 		o := okFull(t, f.Ext, f.data)
@@ -238,32 +260,5 @@ func TestCorpusFormsMatchTheGoldenFiles(t *testing.T) {
 		if !bytes.Equal(want, buf.Bytes()) {
 			t.Errorf("%s: the form changed:\n got %s\nwant %s", f.Case, buf.String(), want)
 		}
-	}
-}
-
-// Why the hard boundary exists: with the segments joined by a space (as a flat text would be) the corpus has false hits; with
-// U+001E and a check per segment it has none (v2 §0 item 4).
-func TestJoiningTheSegmentsWouldCauseFalseHits(t *testing.T) {
-	joined, seg := 0, 0
-	var which []string
-	for _, f := range corpus(t) {
-		if f.Ext == "png" || f.Ext == "jpg" {
-			continue
-		}
-		o := okFull(t, f.Ext, f.data)
-		if len(hostHits(strings.ReplaceAll(o.Full, "\x1e", " "))) > 0 {
-			joined++
-			which = append(which, f.Case)
-		}
-		for _, g := range o.segs() {
-			seg += len(hostHits(g))
-		}
-	}
-	t.Logf("files with a false hit when joined by a space: %v", which)
-	if joined == 0 {
-		t.Error("joining the segments with a space causes no false hit in the corpus: the corpus does not show why the boundary exists")
-	}
-	if seg != 0 {
-		t.Errorf("%d hits on single segments", seg)
 	}
 }

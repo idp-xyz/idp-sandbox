@@ -1,0 +1,10 @@
+{
+ "case": "pdf_py_compressed",
+ "name": "pdf_py_compressed.pdf",
+ "checked": "text",
+ "segments": [
+  "pypdf",
+  "Compressed 1",
+  "Compressed 2"
+ ]
+}

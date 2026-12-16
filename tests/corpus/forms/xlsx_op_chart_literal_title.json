@@ -1,0 +1,20 @@
+{
+ "case": "xlsx_op_chart_literal_title",
+ "name": "xlsx_op_chart_literal_title.xlsx",
+ "checked": "text",
+ "segments": [
+  "Sheet",
+  "财务部",
+  "图表",
+  "财务部",
+  "月收入",
+  "系列一",
+  "Chart 1",
+  "月",
+  "收入",
+  "1 月",
+  "2 月",
+  "3 月",
+  "4 月"
+ ]
+}

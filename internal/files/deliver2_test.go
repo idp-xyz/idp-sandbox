@@ -25,6 +25,7 @@ func TestPartsAreDispatchedByContentTypeNotByPath(t *testing.T) {
 			ctXML: `<Override PartName="/xl/printerSettings/printerSettings1.bin" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings"/>`},
 		"printer settings that are a zip": {kind: "xlsx", extra: []zent{{name: "xl/printerSettings/printerSettings1.bin", data: pkg{kind: "docx"}.bytes()}},
 			ctXML: `<Override PartName="/xl/printerSettings/printerSettings1.bin" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings"/>`},
+		"a binary typed as a worksheet":   {kind: "xlsx", extra: []zent{{name: "xl/printerSettings/printerSettings1.bin", data: []byte{1, 2, 3, 4, 5, 6, 7, 8}}}, ctXML: `<Override PartName="/xl/printerSettings/printerSettings1.bin" ContentType="` + wsType + `"/>`},
 		"an xml part typed as an image":   {kind: "docx", extra: []zent{{name: "word/extra.xml", data: []byte("<a/>")}}, ctXML: `<Override PartName="/word/extra.xml" ContentType="image/png"/>`},
 		"an xml part typed as a binary":   {kind: "docx", extra: []zent{{name: "word/extra.xml", data: []byte("<a/>")}}, ctXML: `<Override PartName="/word/extra.xml" ContentType="application/octet-stream"/>`},
 		"an xml part with no type at all": {kind: "docx", extra: []zent{{name: "word/extra.dat.xml", data: []byte("<a/>")}}, ctXML: `<Override PartName="/word/extra.dat.xml" ContentType=""/>`},
@@ -157,4 +158,16 @@ func TestAnOoxmlPackageIsCheckedAsAStream(t *testing.T) {
 	if used > 48<<20 {
 		t.Errorf("the heap grew by %d MiB for a %d byte package", used>>20, len(data))
 	}
+}
+
+// 附三.7: a hyperlink inside the workbook or document is written as an external relationship whose target starts with #; it goes nowhere
+func TestAnInDocumentHyperlinkIsNotExternal(t *testing.T) {
+	const rt = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
+	rel := func(target string) string {
+		return `<Relationship Id="rIdH" Type="` + rt + `" Target="` + target + `" TargetMode="External"/>`
+	}
+	mustOK(t, "a.xlsx", pkg{kind: "xlsx", rels: rel("#Sheet2!A1")}.bytes())
+	mustOK(t, "a.docx", pkg{kind: "docx", rels: rel("#_Toc185402761")}.bytes())
+	mustRefuse(t, "a.docx", pkg{kind: "docx", rels: rel("file:///c:/x.exe#frag")}.bytes(), VerdictActive)
+	mustRefuse(t, "a.docx", pkg{kind: "docx", rels: rel(`\\srv\share\x#y`)}.bytes(), VerdictActive)
 }

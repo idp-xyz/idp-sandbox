@@ -17,35 +17,41 @@ func fieldRuns(tag string, pieces ...string) string {
 // K25 (v2 §3 D1; §6): the field allowlist; a field is refused at any depth and however its instruction is cut.
 func TestActiveFieldsAreRefusedAtAnyDepth(t *testing.T) {
 	bad := map[string]string{
-		"DDEAUTO over 3 runs":    para(fieldRuns("instrText", "D", "DEAU", `TO "c:\\windows\\system32\\cmd.exe" "/k calc"`)),
-		"mixed case":             para(fieldRuns("instrText", "dDeAuTo c cmd")),
-		"DDE":                    para(fieldRuns("instrText", ` DDE "cmd" "x"`)),
-		"in delInstrText":        para(`<w:del w:author="a"><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:delInstrText>DDEAUTO c d</w:delInstrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>`),
-		"nested in IF":           para(`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>IF 1 = 1 "</w:instrText></w:r>` + fieldRuns("instrText", "DDEAUTO c d") + `<w:r><w:instrText>" ""</w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>`),
-		"INCLUDEPICTURE":         para(fieldRuns("instrText", `INCLUDEPICTURE "http://x/a.png"`)),
-		"INCLUDETEXT":            para(fieldRuns("instrText", `INCLUDETEXT "c:\\a.docx"`)),
-		"RD":                     para(fieldRuns("instrText", `RD "other.docx"`)),
-		"FILLIN":                 para(fieldRuns("instrText", `FILLIN "name?"`)),
-		"ASK":                    para(fieldRuns("instrText", `ASK n "name?"`)),
-		"LINK":                   para(fieldRuns("instrText", `LINK Excel.Sheet.12 "c:\\a.xlsx" "R1C1"`)),
-		"MACROBUTTON":            para(fieldRuns("instrText", `MACROBUTTON AutoOpen click`)),
-		"ADDIN":                  para(fieldRuns("instrText", `ADDIN x`)),
-		"DATABASE":               para(fieldRuns("instrText", `DATABASE \d "x"`)),
-		"PRINT":                  para(fieldRuns("instrText", `PRINT x`)),
-		"EMBED":                  para(fieldRuns("instrText", `EMBED Word.Document.12`)),
-		"IMPORT":                 para(fieldRuns("instrText", `IMPORT a.png`)),
-		"HYPERLINK file":         para(fieldRuns("instrText", `HYPERLINK "file:///c:/a.exe"`)),
-		"HYPERLINK unc":          para(fieldRuns("instrText", `HYPERLINK "\\\\srv\\s\\a"`)),
-		"HYPERLINK javascript":   para(fieldRuns("instrText", `HYPERLINK "javascript:alert(1)"`)),
-		"unknown name":           para(fieldRuns("instrText", `FROBNICATE x`)),
-		"fldSimple":              para(`<w:fldSimple w:instr=" DDEAUTO c d "><w:r><w:t>x</w:t></w:r></w:fldSimple>`),
-		"fldSimple in a table":   `<w:tbl><w:tr><w:tc>` + para(`<w:fldSimple w:instr="INCLUDEPICTURE &quot;http://x/a.png&quot;"/>`) + `</w:tc></w:tr></w:tbl>`,
-		"in a text box":          para(`<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wps:wsp><wps:txbx><w:txbxContent>` + para(fieldRuns("instrText", "DDEAUTO c d")) + `</w:txbxContent></wps:txbx></wps:wsp></w:drawing></mc:Choice></mc:AlternateContent></w:r>`),
-		"begin in one paragraph": para(`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>DDEAU</w:instrText></w:r>`) + para(`<w:r><w:instrText>TO c d</w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>`),
+		"DDEAUTO over 3 runs":  para(fieldRuns("instrText", "D", "DEAU", `TO "c:\\windows\\system32\\cmd.exe" "/k calc"`)),
+		"mixed case":           para(fieldRuns("instrText", "dDeAuTo c cmd")),
+		"DDE":                  para(fieldRuns("instrText", ` DDE "cmd" "x"`)),
+		"in delInstrText":      para(`<w:del w:author="a"><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:delInstrText>DDEAUTO c d</w:delInstrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>`),
+		"nested in IF":         para(`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>IF 1 = 1 "</w:instrText></w:r>` + fieldRuns("instrText", "DDEAUTO c d") + `<w:r><w:instrText>" ""</w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>`),
+		"INCLUDEPICTURE":       para(fieldRuns("instrText", `INCLUDEPICTURE "http://x/a.png"`)),
+		"INCLUDETEXT":          para(fieldRuns("instrText", `INCLUDETEXT "c:\\a.docx"`)),
+		"RD":                   para(fieldRuns("instrText", `RD "other.docx"`)),
+		"FILLIN":               para(fieldRuns("instrText", `FILLIN "name?"`)),
+		"ASK":                  para(fieldRuns("instrText", `ASK n "name?"`)),
+		"LINK":                 para(fieldRuns("instrText", `LINK Excel.Sheet.12 "c:\\a.xlsx" "R1C1"`)),
+		"MACROBUTTON":          para(fieldRuns("instrText", `MACROBUTTON AutoOpen click`)),
+		"ADDIN":                para(fieldRuns("instrText", `ADDIN x`)),
+		"DATABASE":             para(fieldRuns("instrText", `DATABASE \d "x"`)),
+		"PRINT":                para(fieldRuns("instrText", `PRINT x`)),
+		"EMBED":                para(fieldRuns("instrText", `EMBED Word.Document.12`)),
+		"IMPORT":               para(fieldRuns("instrText", `IMPORT a.png`)),
+		"HYPERLINK file":       para(fieldRuns("instrText", `HYPERLINK "file:///c:/a.exe"`)),
+		"HYPERLINK unc":        para(fieldRuns("instrText", `HYPERLINK "\\\\srv\\s\\a"`)),
+		"HYPERLINK javascript": para(fieldRuns("instrText", `HYPERLINK "javascript:alert(1)"`)),
+		"unknown name":         para(fieldRuns("instrText", `FROBNICATE x`)),
+		"fldSimple":            para(`<w:fldSimple w:instr=" DDEAUTO c d "><w:r><w:t>x</w:t></w:r></w:fldSimple>`),
+		"fldSimple in a table": `<w:tbl><w:tr><w:tc>` + para(`<w:fldSimple w:instr="INCLUDEPICTURE &quot;http://x/a.png&quot;"/>`) + `</w:tc></w:tr></w:tbl>`,
+		"in a text box":        para(`<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wps:wsp><wps:txbx><w:txbxContent>` + para(fieldRuns("instrText", "DDEAUTO c d")) + `</w:txbxContent></wps:txbx></wps:wsp></w:drawing></mc:Choice></mc:AlternateContent></w:r>`),
+		// 附三.2: the outer field's instruction is a nested field (QUOTE builds "DDEAUTO ..." at update time); the outer instruction is empty
+		"outer instruction is a nested field": para(`<w:r><w:fldChar w:fldCharType="begin"/></w:r>` + fieldRuns("instrText", `QUOTE "DDEAUTO c:\\windows\\system32\\cmd.exe /k calc"`) + `<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>y</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>`),
+		"begin in one paragraph":              para(`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>DDEAU</w:instrText></w:r>`) + para(`<w:r><w:instrText>TO c d</w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>`),
 	}
 	for name, body := range bad {
 		t.Run(name, func(t *testing.T) { refused(t, "docx", docx(body, nil), "active_content", "docx.field") })
 	}
+	t.Run("a nested outer field is docx.field.other", func(t *testing.T) {
+		body := para(`<w:r><w:fldChar w:fldCharType="begin"/></w:r>` + fieldRuns("instrText", `QUOTE "DDEAUTO c d"`) + `<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>y</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>`)
+		refused(t, "docx", docx(body, nil), "active_content", "docx.field.other")
+	})
 	t.Run("in a header", func(t *testing.T) {
 		d := docx(para(run1("x")), nil, kv{"word/header1.xml", xmlH + `<w:hdr ` + nsDoc + `>` + para(fieldRuns("instrText", "DDEAUTO c d")) + `</w:hdr>`})
 		refused(t, "docx", d, "active_content", "docx.field")
@@ -219,10 +225,13 @@ func TestHiddenAndSideTextIsInFull(t *testing.T) {
 		{"wps/wpsCustom.xml", xmlH + `<wps:custom xmlns:wps="http://wps.example/ns"><wps:note>WPS词</wps:note></wps:custom>`},
 	}
 	o := okFull(t, "docx", docx(body, nil, extras...))
-	for _, w := range []string{"隐藏词", "插入词", "删除词", "作者甲", "作者乙", "选择框", "回退框", "页眉词", "页脚词", "脚注词", "尾注词", "批注词", "批注人", "术语词", "标题词", "主题词", "创建者词", "关键词词", "描述词", "修改者词", "分类词", "公司词", "经理词", "部件标题词", "自定义值词", "自定义XML词", "WPS词"} {
+	for _, w := range []string{"隐藏词", "插入词", "删除词", "作者甲", "作者乙", "选择框", "回退框", "页眉词", "页脚词", "脚注词", "尾注词", "批注词", "批注人", "术语词", "标题词", "主题词", "创建者词", "关键词词", "描述词", "修改者词", "分类词", "公司词", "经理词", "自定义值词", "自定义XML词", "WPS词"} {
 		if !o.has(w) {
 			t.Errorf("%q is not in the form", w)
 		}
+	}
+	if o.has("部件标题词") {
+		t.Errorf("the titles of parts of app.xml are in the form (only Company and Manager are text of the member's)")
 	}
 	if o.has("13800138000") || o.has("2024-01-01") {
 		t.Errorf("a number or a date is in the form")

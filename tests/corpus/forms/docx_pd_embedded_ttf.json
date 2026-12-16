@@ -1,0 +1,20 @@
+{
+ "case": "docx_pd_embedded_ttf",
+ "name": "docx_pd_embedded_ttf.docx",
+ "checked": "text",
+ "segments": [
+  "文档里内嵌了一个 TrueType 字体。",
+  "内嵌字体",
+  "办公助手",
+  "办公助手",
+  "%1.",
+  "%1.",
+  "%1.",
+  "%1.",
+  "",
+  "",
+  "",
+  "%1.",
+  ""
+ ]
+}

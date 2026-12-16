@@ -1,0 +1,22 @@
+{
+ "case": "docx_pd_hyperlinks",
+ "name": "docx_pd_hyperlinks.docx",
+ "checked": "text",
+ "segments": [
+  "参见 在线报告回到目录",
+  "https://example.com/report?id=7&lang=zh",
+  "#_Toc185402761",
+  "超链接",
+  "办公助手",
+  "办公助手",
+  "%1.",
+  "%1.",
+  "%1.",
+  "%1.",
+  "",
+  "",
+  "",
+  "%1.",
+  ""
+ ]
+}

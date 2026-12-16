@@ -1,0 +1,16 @@
+{
+ "case": "pdf_py_nested_outline",
+ "name": "pdf_py_nested_outline.pdf",
+ "checked": "text",
+ "segments": [
+  "pypdf",
+  "Part",
+  "Part A",
+  "Part B",
+  "Appendix",
+  "Section 1",
+  "Section 2",
+  "Section 3",
+  "Section 4"
+ ]
+}

@@ -1,0 +1,18 @@
+{
+ "case": "pdf_rl_bookmarks",
+ "name": "pdf_rl_bookmarks.pdf",
+ "checked": "text",
+ "segments": [
+  "书签",
+  "办公助手",
+  "测试",
+  "anonymous",
+  "ReportLab PDF Library - (opensource)",
+  "第一章 概述",
+  "第二章 方案",
+  "第三章 预算",
+  "第一章 概述",
+  "第二章 方案",
+  "第三章 预算"
+ ]
+}

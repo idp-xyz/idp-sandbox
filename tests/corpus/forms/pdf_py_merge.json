@@ -1,0 +1,14 @@
+{
+ "case": "pdf_py_merge",
+ "name": "pdf_py_merge.pdf",
+ "checked": "text",
+ "segments": [
+  "Merged",
+  "merge",
+  "pypdf",
+  "First 1",
+  "First 2",
+  "Second 1",
+  "Second 2"
+ ]
+}
