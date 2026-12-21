@@ -31,7 +31,7 @@ jobs:
         run: make images
       # The Python half of the delivery check and the isolation tests are part of the tests: CI=true (set by Actions) turns every skip of them
       # into a failure, so that an image or a wheel that is missing fails the build instead of passing it (delivered-files-design-v2.md appendix 3, 5).
-      - name: The office image (officecli and the PDF tools, each pinned by SHA-256): the tests that need it run, they are not skipped
+      - name: 'The office image (officecli and the PDF tools, each pinned by SHA-256): the tests that need it run, they are not skipped'
         run: make office-image
       - name: The extractor's image (pypdf by its SHA-256) and the test-only image that makes the corpus with the real tools (by hashes)
         run: make filecheck-image corpusgen-image
