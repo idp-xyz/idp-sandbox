@@ -77,7 +77,7 @@ func TestEveryBaseImageIsTheMirrorsAndTheCheckSeesAFloatingOne(t *testing.T) {
 	}
 	for name, files := range map[string]map[string]string{
 		"a floating FROM":                         {"Dockerfile": "FROM python:3.12-slim\n"},
-		"a source FROM":                           {"d/Dockerfile.x": "FROM public.ecr.aws/docker/library/python:3.12-slim\n"},
+		"a source FROM":                           {"d/Dockerfile.x": "FROM public.ecr.aws/docker/library/python:3.12-slim\n"}, // mirror:upstream: a case the check must refuse
 		"a floating ARG default":                  {"Dockerfile": "ARG BASE=python:3.12-slim\nFROM ${BASE}\n"},
 		"a floating BASE":                         {"build.sh": "BASE=\"${BASE:-python:3.12-slim}\"\n"},
 		"a bare FROM":                             {"Dockerfile": "FROM alpine\n"},
