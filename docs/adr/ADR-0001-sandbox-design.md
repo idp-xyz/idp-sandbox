@@ -467,3 +467,13 @@ Kubernetes 上真实的 ConfigMap 分块挂载、gVisor RuntimeClass 与 `ulimit
 **D67 图片类型的别名。** 生产者写的 `image/x-png`（`.png`），`image/jpg`、`image/pjpeg`（`.jpg`、`.jpeg`）都认；表在 `internal/files/parttypes.go` 与 Python 的 `PART_TYPES` 两边同改，`TestPartTypesTablesAreTheSameInGoAndPython` 仍然成立。别的图片类型（如 `image/gif`）照拒。
 
 **D68 内容类型的参数。** Go 和 Python 现在同样处理：去掉 `;` 之后的参数、去空白、转小写，再比较。带参数的 relationships 类型挂在 header 上，Go 也拒（`TestImageTypeAliasesAndContentTypeParameters`，Python 一侧 `TestImageTypeAliasesAndParametersInTheExtractor`，对旧代码都是红）。
+
+## 第 4 批：文件名规则与不显示字符的共用测试向量（D69；决策人委托维护方决定；设计在平台仓库 `docs/adr/name-vectors-design.md`）
+
+**D69 本仓库是向量的生产者。** `internal/files/testdata/names.json`（`version` 1，只含 ASCII，输入输出写成 UTF-8 字节的小写十六进制，键序固定、2 空格缩进、末尾换行）；`internal/files/names_vectors_test.go`：`TestNameVectors`（`-update` 重写文件，平时断言实现等于文件，N5）、`TestTheNotShownSetIsTheSharedOne`（N1）、`TestSafeNameFollowsTheSharedVectors`（N2）、`TestExportNameFollowsTheSharedVectors`（N3）。
+
+**方法。** 三个仓库各自对 0 到 0x10FFFF 的全部码位（不含代理区 D800–DFFF，Go 字符串放不进去）穷举自己的"不显示"判定，与沙箱生成的 `names.json` 里的 25 个闭区间比；`safeName` 70 条、`exportName` 45 条向量逐条比。向量文件由沙箱 `go test ./internal/files -run TestNameVectors -update` 生成，平时该测试断言沙箱的实现等于文件；HOST 与 Workspace 各存一份逐字节相同的复制，平台的 `GOLDEN_PAIRS`（`tools/platform.py check`）逐字节比较。
+
+**实际结果：没有不一致。** 三个实现的"不显示"判定本来就是同一个表达式（Unicode 的 Cf、Other_Default_Ignorable_Code_Point、Variation_Selector 三个属性之并），穷举结果相同；截断、修剪、`document`、`.` 与 `..` 的结果也相同。取并集的规则（设计 2.4）因此没有改任何一个码位，也没有改任何一条名字规则；改动前后的码位集合相同，没有普通名字因此被拒绝或改变（带 VS16 的 emoji、ZWJ 连接的 emoji 序列在 D253 起就已被去掉选择符与连接符，向量里用 `heart`、`family` 两条固定下来）。
+
+**移除行：** 在 HOST 的 `isInvisible` 去掉 U+2066 → HOST 的 N1 变红（见 idp-host D296）；在 Workspace 的 SafeName 保留 `|` → Workspace 的 N2 变红；改 HOST 复制的一个字节 → `platform.py check` 报 golden file differ。
