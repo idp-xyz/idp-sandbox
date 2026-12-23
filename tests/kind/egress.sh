@@ -10,6 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 CLUSTER="${KIND_CLUSTER:-kind}"
+kubectl() { command kubectl --context "kind-$CLUSTER" "$@"; }   # the named cluster, not the current context
 TEST=idp-sandbox-egress-test
 bash deploy/build.sh idp-sandbox:ci
 bash deploy/build-egress.sh idp-sandbox-egress:ci
@@ -156,7 +157,8 @@ kubectl -n idp-sandbox rollout status deploy/idp-sandbox-egress --timeout=180s
 # probed before the proxy was ready, which it only warns about
 kubectl -n idp-sandbox rollout restart deploy/idp-sandbox >/dev/null
 kubectl -n idp-sandbox rollout status deploy/idp-sandbox --timeout=240s
-kubectl -n idp-sandbox port-forward svc/idp-sandbox 8570:8570 >/dev/null 2>&1 & PF=$!
+# not through the function: $! would be a subshell, and killing it would leave the port-forward running
+command kubectl --context "kind-$CLUSTER" -n idp-sandbox port-forward svc/idp-sandbox 8570:8570 >/dev/null 2>&1 & PF=$!
 # ready when a well-formed tools/list answers 200 (it needs no caller). The bodiless POST this replaces was always
 # answered with 400, so curl -f never succeeded and the loop slept its full 30 seconds.
 READY=""
@@ -166,7 +168,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 [[ -n "$READY" ]] || { echo "FAIL: idp-sandbox did not answer tools/list on 127.0.0.1:8570 within 30 seconds" >&2; exit 1; }
-NO_PROXY="${NO_PROXY:-},127.0.0.1,localhost" no_proxy="${no_proxy:-},127.0.0.1,localhost" python3 tests/kind/egress.py
+NO_PROXY="${NO_PROXY:-},127.0.0.1,localhost" no_proxy="${no_proxy:-},127.0.0.1,localhost" KIND_CLUSTER="$CLUSTER" python3 tests/kind/egress.py
 kill "$PF" 2>/dev/null || true; PF=""
 
 # The start-up probe (D22), the other way round: a policy that lets egress runs out to anywhere. The service must find

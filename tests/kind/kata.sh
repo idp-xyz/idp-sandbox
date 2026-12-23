@@ -9,7 +9,9 @@
 # on nested virtualization (a vCPU register dump before QMP came up); Cloud Hypervisor works. sandbox_cgroup_only=false
 # (the node's kubelet uses the systemd cgroup driver). Do not give the RuntimeClass a pod overhead here.
 set -euo pipefail
-NODE="${KIND_NODE:-kind-control-plane}" T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+CLUSTER="${KIND_CLUSTER:-kind}"
+kubectl() { command kubectl --context "kind-$CLUSTER" "$@"; }   # the named cluster, not the current context
+NODE="${KIND_NODE:-$CLUSTER-control-plane}" T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 KATA_VERSION="${KATA_VERSION:-4.3.1}"
 if [[ -z "${KATA_TARBALL:-}" ]]; then
   KATA_TARBALL="$T/kata-go-static.tar.zst"

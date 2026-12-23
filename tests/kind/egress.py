@@ -13,6 +13,8 @@ import time
 import urllib.request
 
 URL = os.environ.get("SANDBOX_URL", "http://127.0.0.1:8570/mcp")   # a port-forward to svc/idp-sandbox
+# the cluster the scripts name (KIND_CLUSTER); run by hand without it, whatever kubectl points at
+KUBECTL = ["kubectl"] + (["--context", "kind-" + os.environ["KIND_CLUSTER"]] if os.environ.get("KIND_CLUSTER") else [])
 RUNS, SVC, TEST = "idp-sandbox-runs", "idp-sandbox", "idp-sandbox-egress-test"
 META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}
 ACME, GLOBEX = f"acme-site.{TEST}.svc.cluster.local", f"globex-site.{TEST}.svc.cluster.local"
@@ -21,7 +23,7 @@ failed = []
 
 
 def kubectl(*args):
-    return subprocess.run(["kubectl", *args], capture_output=True, text=True, timeout=60).stdout
+    return subprocess.run([*KUBECTL, *args], capture_output=True, text=True, timeout=60).stdout
 
 
 def jsonpath(path, *args):

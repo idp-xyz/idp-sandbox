@@ -9,13 +9,15 @@ import time
 import urllib.request
 
 URL = os.environ.get("SANDBOX_URL", "http://127.0.0.1:8570/mcp")   # a port-forward to svc/idp-sandbox
+# the cluster the scripts name (KIND_CLUSTER); run by hand without it, whatever kubectl points at
+KUBECTL = ["kubectl"] + (["--context", "kind-" + os.environ["KIND_CLUSTER"]] if os.environ.get("KIND_CLUSTER") else [])
 RUNS = "idp-sandbox-runs"
 META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}
 failed = []
 
 
 def cluster_ip(*svc):
-    out = subprocess.run(["kubectl", *svc, "-o", "jsonpath={.spec.clusterIP}"], capture_output=True, text=True, timeout=30).stdout.strip()
+    out = subprocess.run([*KUBECTL, *svc, "-o", "jsonpath={.spec.clusterIP}"], capture_output=True, text=True, timeout=30).stdout.strip()
     if not out:
         sys.exit("cannot find the service address: set API_IP and SANDBOX_IP, or run with kubectl pointing at the cluster")
     return out
@@ -52,7 +54,7 @@ def text(r):
 
 
 def kubectl(*args):
-    return subprocess.run(["kubectl", *args], capture_output=True, text=True, timeout=60).stdout
+    return subprocess.run([*KUBECTL, *args], capture_output=True, text=True, timeout=60).stdout
 
 
 def run(ws, code, **kw):

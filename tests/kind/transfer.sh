@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Files of any content through the Kubernetes backend on a real cluster (ADR-0001 D19): tests/kube runs the backend as
 # the service account of deploy/kubernetes, with its Role and the quota of the runs namespace, and moves files of up to
-# 25 MiB in (ConfigMaps) and out (pod logs). Needs the cluster kubectl points at to have deploy/kubernetes applied
+# 25 MiB in (ConfigMaps) and out (pod logs). Needs the kind cluster KIND_CLUSTER (default kind) to have deploy/kubernetes applied
 # (tests/kind/smoke.sh does that; APPLY=1 applies the namespaces, the Role and the quota only) and the helper image on
-# its nodes (LOAD_LOCAL_IMAGES=1 loads alpine:3.22 from the local Docker daemon into the kind cluster KIND_CLUSTER).
+# its nodes (LOAD_LOCAL_IMAGES=1 loads alpine:3.22 from the local Docker daemon into it).
 #   bash tests/kind/transfer.sh                                       after smoke.sh, on the same cluster
 #   IDP_SANDBOX_RUNTIME_CLASS=gvisor bash tests/kind/transfer.sh      the same under gVisor (tests/kind/gvisor.sh) or kata
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 CLUSTER="${KIND_CLUSTER:-kind}"
+kubectl() { command kubectl --context "kind-$CLUSTER" "$@"; }   # the named cluster, not the current context
 if [[ "${APPLY:-0}" == 1 ]]; then
   for f in namespace rbac runs-limits; do kubectl apply -f "deploy/kubernetes/$f.yaml" >/dev/null; done
 fi

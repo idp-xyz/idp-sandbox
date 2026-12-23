@@ -7,6 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 CLUSTER="${KIND_CLUSTER:-kind}"
+kubectl() { command kubectl --context "kind-$CLUSTER" "$@"; }   # the named cluster, not the current context
 bash deploy/build.sh idp-sandbox:ci
 # load an image into the cluster; a Docker with the containerd image store saves all platforms and kind's import
 # then fails, so save the one platform the nodes run
@@ -31,7 +32,8 @@ grep -q 'idp-sandbox:ci' .local-kind.yaml || { echo "the image was not substitut
 kubectl apply -f .local-kind.yaml >/dev/null
 trap 'kubectl -n idp-sandbox logs deploy/idp-sandbox --tail 60 || true; kubectl -n idp-sandbox-runs get all,pvc,networkpolicy || true; kill $PF 2>/dev/null || true' EXIT
 kubectl -n idp-sandbox rollout status deploy/idp-sandbox --timeout=180s
-kubectl -n idp-sandbox port-forward svc/idp-sandbox 8570:8570 >/dev/null 2>&1 & PF=$!
+# not through the function: $! would be a subshell, and killing it would leave the port-forward running
+command kubectl --context "kind-$CLUSTER" -n idp-sandbox port-forward svc/idp-sandbox 8570:8570 >/dev/null 2>&1 & PF=$!
 # ready when a well-formed tools/list answers 200 (it needs no caller). The bodiless POST this replaces was always
 # answered with 400, so curl -f never succeeded and the loop slept its full 30 seconds.
 READY=""
@@ -42,4 +44,4 @@ for _ in $(seq 1 30); do
 done
 [[ -n "$READY" ]] || { echo "FAIL: idp-sandbox did not answer tools/list on 127.0.0.1:8570 within 30 seconds" >&2; exit 1; }
 # cluster IPs, not names: a blocked DNS lookup would hang the probe past the run's time limit
-API_IP="$(kubectl get svc kubernetes -o jsonpath='{.spec.clusterIP}')" SANDBOX_IP="$(kubectl -n idp-sandbox get svc idp-sandbox -o jsonpath='{.spec.clusterIP}')" python3 tests/kind/check.py
+API_IP="$(kubectl get svc kubernetes -o jsonpath='{.spec.clusterIP}')" SANDBOX_IP="$(kubectl -n idp-sandbox get svc idp-sandbox -o jsonpath='{.spec.clusterIP}')" KIND_CLUSTER="$CLUSTER" python3 tests/kind/check.py

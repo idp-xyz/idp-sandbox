@@ -15,7 +15,9 @@
 # turned off for all pods (kubelet-kubepods.slice), or a memory bomb spills into swap instead of being killed.
 # The inotify limits and the swap setting are lost when WSL restarts: run this again.
 set -euo pipefail
-NODE="${KIND_NODE:-kind-control-plane}" VERSION="${GVISOR_VERSION:-20260126.0}" PLATFORM="${GVISOR_PLATFORM:-kvm}"
+CLUSTER="${KIND_CLUSTER:-kind}"
+kubectl() { command kubectl --context "kind-$CLUSTER" "$@"; }   # the named cluster, not the current context
+NODE="${KIND_NODE:-$CLUSTER-control-plane}" VERSION="${GVISOR_VERSION:-20260126.0}" PLATFORM="${GVISOR_PLATFORM:-kvm}"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 U="https://storage.googleapis.com/gvisor/releases/release/$VERSION/x86_64"
 for f in runsc containerd-shim-runsc-v1 runsc.sha512 containerd-shim-runsc-v1.sha512; do curl -sfL --retry 3 --retry-all-errors -o "$T/$f" "$U/$f"; done
