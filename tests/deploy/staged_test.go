@@ -76,7 +76,7 @@ func TestEveryBaseImageIsTheMirrorsAndTheCheckSeesAFloatingOne(t *testing.T) {
 		t.Fatalf("the repository names a base that is not the mirror's:\n%s", out)
 	}
 	for name, files := range map[string]map[string]string{
-		"a floating FROM":                         {"Dockerfile": "FROM python:3.12-slim\n"},
+		"a floating FROM":                         {"Dockerfile": "FROM python:3.12-slim\n"},                                   // mirror:upstream: a case the check must refuse
 		"a source FROM":                           {"d/Dockerfile.x": "FROM public.ecr.aws/docker/library/python:3.12-slim\n"}, // mirror:upstream: a case the check must refuse
 		"a floating ARG default":                  {"Dockerfile": "ARG BASE=python:3.12-slim\nFROM ${BASE}\n"},
 		"a floating BASE":                         {"build.sh": "BASE=\"${BASE:-python:3.12-slim}\"\n"},
@@ -84,11 +84,11 @@ func TestEveryBaseImageIsTheMirrorsAndTheCheckSeesAFloatingOne(t *testing.T) {
 		"a bare FROM with AS":                     {"Dockerfile": "FROM python AS build\n"},
 		"a stage nobody declared":                 {"Dockerfile": "FROM build AS final\n"},
 		"a bare ARG default":                      {"Dockerfile": "ARG BASE=python\nFROM ${BASE}\n"},
-		"an ARG with a digit":                     {"Dockerfile": "ARG BASE2=python:3.12-slim\nFROM ${BASE2}\n"},
+		"an ARG with a digit":                     {"Dockerfile": "ARG BASE2=python:3.12-slim\nFROM ${BASE2}\n"}, // mirror:upstream: a case the check must refuse
 		"an ARG with a bare default used by FROM": {"Dockerfile": "ARG IMG=alpine\nFROM $IMG\n"},
 		"another variable in a script":            {"build.sh": "IMG=\"${IMG:-python:3.12-slim}\"\ndocker run \"$IMG\"\n"},
 		"a bare default in a script":              {"build.sh": "IMG=\"${IMG:-alpine}\"\n"},
-		"a build-arg in a script":                 {"build.sh": "docker build --build-arg BASE=python:3.12-slim -t x .\n"},
+		"a build-arg in a script":                 {"build.sh": "docker build --build-arg BASE=python:3.12-slim -t x .\n"}, // mirror:upstream: a case the check must refuse
 		"a build-arg of another name":             {"Dockerfile": "ARG FOO\nFROM ${FOO}\n", "build.sh": "docker build --build-arg FOO=python:3.12 .\n"},
 	} {
 		dir := t.TempDir()
@@ -102,8 +102,8 @@ func TestEveryBaseImageIsTheMirrorsAndTheCheckSeesAFloatingOne(t *testing.T) {
 		}
 	}
 	ok := t.TempDir()
-	_ = os.WriteFile(filepath.Join(ok, "Dockerfile"), []byte("ARG BASE=ghcr.io/idp-xyz/mirror:x__y\nFROM ${BASE} AS build\nFROM scratch\nFROM build\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(ok, "ok.sh"), []byte("docker build --build-arg BASE=\"ghcr.io/idp-xyz/mirror:x__y\" --build-arg V=1 .\nIMG=\"${IMG:-idp-sandbox-office:dev}\"\nX=\"${LOAD_IMAGES:-0}\"\ndocker run \"${B:-$BASE}\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ok, "Dockerfile"), []byte("ARG BASE=ghcr.io/idp-xyz/mirror:public.ecr.aws__docker__library__python__3.12-slim\nFROM ${BASE} AS build\nFROM scratch\nFROM build\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ok, "ok.sh"), []byte("docker build --build-arg BASE=\"ghcr.io/idp-xyz/mirror:public.ecr.aws__docker__library__python__3.12-slim\" --build-arg V=1 .\nIMG=\"${IMG:-idp-sandbox-office:dev}\"\nX=\"${LOAD_IMAGES:-0}\"\ndocker run \"${B:-$BASE}\"\n"), 0o644)
 	if out, err := run(ok); err != nil {
 		t.Errorf("the mirror's name was refused: %s", out)
 	}
